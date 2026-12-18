@@ -12,7 +12,16 @@
 #include <mbedtls/platform_util.h>
 #include <string.h>
 
+typedef struct {
+  RtpEncoder rtp;
+  H264Frame frame;
+  uint8_t data[PEER_MAX_VIDEO_BYTES];
+  uint32_t last_ms;
+  int started;
+} VideoSender;
+
 struct PeerConnection {
+  VideoSender *video;
   PeerConfiguration config;
   char stun_urls[5][256];
   PeerConnectionState state;
@@ -32,6 +41,9 @@ struct PeerConnection {
   size_t sdp_size;
   uint8_t packet[STUN_ATTR_BUF_SIZE], plain[STUN_ATTR_BUF_SIZE];
   int packet_size, offered, remote_set, audio_send_result;
+  int audio_retry_bytes;
+  uint32_t audio_retry_start;
+  uint32_t audio_retry_due_ms;
   uint32_t check_started;
   uint32_t last_rtp_ms;
   uint16_t last_rtp_sequence;
@@ -48,6 +60,11 @@ static void transition(PeerConnection *pc, PeerConnectionState state) {
     pc->onstate(state, pc->config.user_data);
 }
 static void release(PeerConnection *pc) {
+  if (pc->video) {
+    mbedtls_platform_zeroize(pc->video, sizeof(*pc->video));
+    free(pc->video);
+    pc->video = NULL;
+  }
   sctp_destroy_association(&pc->sctp);
   dtls_srtp_deinit(&pc->dtls);
   agent_destroy(&pc->agent);
@@ -61,6 +78,7 @@ static void release(PeerConnection *pc) {
   mbedtls_platform_zeroize(pc->packet, sizeof(pc->packet));
   mbedtls_platform_zeroize(pc->plain, sizeof(pc->plain));
   mbedtls_platform_zeroize(&pc->encoder, sizeof(pc->encoder));
+  pc->audio_retry_bytes = 0;
   mbedtls_platform_zeroize(pc->decoder.pending, sizeof(pc->decoder.pending));
   pc->decoder.buffered = 0;
 }
@@ -107,18 +125,40 @@ static int send_dtls(void *ctx, const unsigned char *buf, size_t size) {
     return (int)size;
   return sent;
 }
+// Preserve the encoder's already protected bytes only when sendto actually
+// rejected this datagram. A stale socket error must never authorize a retry.
+static int send_audio_datagram(PeerConnection *pc, int n) {
+  UdpSocket *socket = &pc->agent.udp_sockets[0];
+  const uint32_t errors = socket->send_errors;
+  const int sent = agent_send(&pc->agent, pc->encoder.buf, n);
+  if (sent < 0 && socket->send_errors != errors &&
+      udp_socket_send_would_block(socket))
+    return 1;
+  return sent == n ? 0 : -1;
+}
 static void send_rtp(uint8_t *packet, size_t size, void *ctx) {
   PeerConnection *pc = ctx;
   int n = (int)size;
   pc->audio_send_result = -1;
-  if (!dtls_srtp_encrypt_rtp_packet(&pc->dtls, packet, &n))
-    pc->audio_send_result = agent_send(&pc->agent, packet, n) == n ? 0 : -1;
+  if (packet != pc->encoder.buf ||
+      dtls_srtp_encrypt_rtp_packet(&pc->dtls, packet, &n))
+    return;
+  int result = send_audio_datagram(pc, n);
+  if (result == 1) {
+    pc->audio_retry_bytes = n;
+    pc->audio_retry_start = ports_get_epoch_time();
+    pc->audio_retry_due_ms = 4;
+  } else {
+    pc->audio_send_result = result;
+  }
 }
 PeerConnection *peer_connection_create(PeerConfiguration *config) {
   if (!peer_runtime_ready() || !config ||
       (config->audio_codec != CODEC_NONE &&
        config->audio_codec != CODEC_OPUS) ||
-      config->video_codec != CODEC_NONE ||
+      (config->video_codec != CODEC_NONE &&
+       (config->video_codec != CODEC_H264 ||
+        config->audio_codec != CODEC_OPUS)) ||
       (config->datachannel != DATA_CHANNEL_NONE &&
        config->datachannel != DATA_CHANNEL_STRING &&
        config->datachannel != DATA_CHANNEL_BINARY) ||
@@ -163,6 +203,14 @@ PeerConnection *peer_connection_create(PeerConfiguration *config) {
       goto bad;
     rtp_decoder_init(&pc->decoder, config->audio_codec, config->onaudiotrack,
                      config->user_data);
+  }
+  if (config->video_codec) {
+    pc->video = calloc(1, sizeof(*pc->video));
+    if (!pc->video)
+      goto bad;
+    rtp_encoder_init(&pc->video->rtp, CODEC_H264, NULL, NULL);
+    if (!pc->video->rtp.ssrc || pc->video->rtp.ssrc == pc->encoder.ssrc)
+      goto bad;
   }
   pc->sctp.userdata = config->user_data;
   peer_runtime_add();
@@ -231,11 +279,13 @@ const char *peer_connection_create_offer(PeerConnection *pc) {
   char candidates[2048];
   agent_get_local_description(&pc->agent, candidates, sizeof(candidates));
   char *scratch = malloc(PEER_SDP_LIMIT);
-  int result = !scratch || !candidates[0] ||
-               peer_sdp_offer(scratch, PEER_SDP_LIMIT, pc->agent.local_ufrag,
-                              pc->agent.local_upwd, pc->dtls.local_fingerprint,
-                              pc->encoder.ssrc, !!pc->config.audio_codec,
-                              !!pc->config.datachannel, candidates);
+  int result =
+      !scratch || !candidates[0] ||
+      peer_sdp_offer_video(scratch, PEER_SDP_LIMIT, pc->agent.local_ufrag,
+                           pc->agent.local_upwd, pc->dtls.local_fingerprint,
+                           pc->encoder.ssrc, !!pc->config.audio_codec,
+                           !!pc->config.datachannel, candidates,
+                           pc->video ? pc->video->rtp.ssrc : 0);
   if (!result) {
     size_t size = strlen(scratch) + 1;
     pc->sdp = malloc(size);
@@ -279,7 +329,8 @@ int peer_connection_set_remote_description_n(PeerConnection *pc,
   PeerSdp remote;
   if (peer_sdp_parse(sdp, size, &remote) || remote.setup == 3 ||
       remote.audio != !!pc->config.audio_codec ||
-      remote.data != !!pc->config.datachannel ||
+      remote.data != !!pc->config.datachannel || remote.video != !!pc->video ||
+      (remote.video && strcmp(remote.video_mid, "video")) ||
       (remote.audio && strcmp(remote.audio_mid, "audio")) ||
       (remote.data && strcmp(remote.data_mid, "data"))) {
     mbedtls_platform_zeroize(&remote, sizeof(remote));
@@ -338,6 +389,33 @@ static int read_dtls(PeerConnection *pc) {
   }
   return 0;
 }
+void peer_connection_cancel_video(PeerConnection *pc) {
+  if (pc && pc->video) {
+    VideoSender *v = pc->video;
+    mbedtls_platform_zeroize(v->data, v->frame.size);
+    v->frame = (H264Frame){0};
+  }
+}
+static void poll_video(PeerConnection *pc) {
+  VideoSender *v = pc->video;
+  if (!v || !v->frame.size)
+    return;
+  int n = rtp_h264_next(&v->frame, &v->rtp);
+  const int last = v->rtp.buf[1] & 128;
+  if (n <= 0 || dtls_srtp_encrypt_rtp_packet(&pc->dtls, v->rtp.buf, &n) ||
+      agent_send(&pc->agent, v->rtp.buf, n) != n) {
+    ++pc->stats.video_send_errors;
+    peer_connection_cancel_video(pc);
+    return;
+  }
+  ++pc->stats.video_packets_sent;
+  pc->stats.video_bytes_sent += n;
+  if (last) {
+    ++pc->stats.video_frames_sent;
+    peer_connection_cancel_video(pc);
+  }
+}
+
 int peer_connection_loop(PeerConnection *pc) {
   if (!pc || pc->state == PEER_CONNECTION_FAILED)
     return -1;
@@ -373,6 +451,7 @@ int peer_connection_loop(PeerConnection *pc) {
     // Expire reorder gaps even when the next UDP packet never arrives or
     // buffered DTLS records occupy this poll.
     rtp_decoder_flush(&pc->decoder, now);
+    poll_video(pc);
     if ((uint32_t)(now - pc->agent.binding_request_sent_time) >=
             pc->agent.consent_interval &&
         agent_send_binding_request(&pc->agent) < 0)
@@ -451,6 +530,7 @@ static int send_audio(PeerConnection *pc, const uint8_t *packet, size_t size,
                       const uint32_t *capture_timestamp) {
   if (!pc || pc->state != PEER_CONNECTION_CONNECTED || !pc->config.audio_codec)
     return -1;
+  pc->audio_retry_bytes = 0;
   if (!agent_has_consent(&pc->agent) || pc->sctp.failed ||
       pc->dtls.state != DTLS_SRTP_STATE_CONNECTED)
     return -1;
@@ -459,6 +539,30 @@ static int send_audio(PeerConnection *pc, const uint8_t *packet, size_t size,
                         : rtp_encoder_encode(&pc->encoder, packet, size))
     return -1;
   return pc->audio_send_result;
+}
+static int retry_audio_at(PeerConnection *pc, uint32_t now) {
+  if (!pc || !pc->audio_retry_bytes)
+    return -1;
+  const uint32_t age = now - pc->audio_retry_start;
+  if (age >= 20 || pc->state != PEER_CONNECTION_CONNECTED || pc->sctp.failed ||
+      pc->dtls.state != DTLS_SRTP_STATE_CONNECTED ||
+      !agent_has_consent(&pc->agent)) {
+    pc->audio_retry_bytes = 0;
+    return -1;
+  }
+  // Give the local queue time to drain without blocking the receive loop.
+  if (age < pc->audio_retry_due_ms)
+    return 1;
+  int result = send_audio_datagram(pc, pc->audio_retry_bytes);
+  if (result == 1 && age < 12) {
+    pc->audio_retry_due_ms = 12;
+    return 1;
+  }
+  pc->audio_retry_bytes = 0;
+  return result == 0 ? 0 : -1;
+}
+int peer_connection_retry_audio(PeerConnection *pc) {
+  return retry_audio_at(pc, ports_get_epoch_time());
 }
 int peer_connection_send_audio(PeerConnection *pc, const uint8_t *packet,
                                size_t size) {
@@ -470,10 +574,22 @@ int peer_connection_send_audio_at(PeerConnection *pc, const uint8_t *packet,
 }
 int peer_connection_send_video(PeerConnection *pc, const uint8_t *packet,
                                size_t size) {
-  (void)pc;
-  (void)packet;
-  (void)size;
-  return -1;
+  if (!pc || !pc->video || pc->state != PEER_CONNECTION_CONNECTED ||
+      !agent_has_consent(&pc->agent) || pc->sctp.failed ||
+      pc->dtls.state != DTLS_SRTP_STATE_CONNECTED)
+    return -1;
+  VideoSender *v = pc->video;
+  uint32_t now = ports_get_epoch_time();
+  if (v->frame.size || (v->started && now == v->last_ms) ||
+      rtp_h264_begin(&v->frame, packet, size))
+    return -1;
+  memcpy(v->data, packet, size);
+  v->frame.data = v->data;
+  if (v->started)
+    v->rtp.timestamp += (now - v->last_ms) * 90u;
+  v->last_ms = now;
+  v->started = 1;
+  return 0;
 }
 int peer_connection_datachannel_send_sid(PeerConnection *pc, char *message,
                                          size_t size, uint16_t sid) {

@@ -1,6 +1,6 @@
 # Portable peer connection (experimental)
 
-An independently buildable C WebRTC library for Opus audio and data channels.
+An independently buildable C WebRTC library for Opus audio, optional outbound H.264 video and data channels.
 **Unsupported experiment: not an officially supported OpenAI SDK, and not a
 production security certification.** The API and supported protocol subset may
 change. The Waveshare, M5Stack CoreS3 LITE, and Sonatino examples use this
@@ -62,6 +62,14 @@ Implemented and tested:
   When that window fills, playback advances from the nearest received packet
   instead of discarding the rest of a recovered burst. A missing packet that
   arrives after that decision is considered late.
+- Optional send-only H.264 alongside Opus. Set `video_codec = CODEC_H264`
+  and call `peer_connection_send_video` with an Annex B access unit. The
+  peer copies up to 64 KiB, accepts one frame at a time and sends one
+  packet per poll. Payload 96 uses a separate SSRC, 90 kHz clock, constrained
+  baseline 42e01f and packetization mode 1. Adjacent SPS and PPS units share
+  a STAP-A packet when they fit. Other units use single NAL or FU-A packets.
+  The peer counts successfully sent video packets and their encrypted bytes.
+  The application supplies the encoder and periodic IDR frames.
 - Reliable ordered data channels, UTF-8 text or binary, bounded reassembly.
 - POSIX host backend and an ESP-IDF/LwIP port shared by the device examples.
 - One authenticated local peer-reflexive mapping learned during initial ICE
@@ -69,7 +77,7 @@ Implemented and tested:
 
 Explicitly unsupported: answering offers, renegotiation/ICE restart, trickle ICE,
 ICE role conflicts, remote peer-reflexive candidate discovery, TURN allocations, TCP,
-IPv6, mDNS resolution, video, other audio codecs, unordered/partial-reliability channels,
+IPv6, mDNS resolution, receiving video, other audio codecs, unordered/partial-reliability channels,
 channel reopening/reset, unidirectional/inactive audio, RTP retransmission, congestion control, adaptive jitter buffering, packet-loss concealment,
 and outbound RTCP reports. Authenticated incoming RTCP is validated and counted;
 RTCP feedback does not yet adjust media behavior. This is a bounded framework,
@@ -193,8 +201,15 @@ checks retain their 4–6 second cadence and the last authenticated response's
 30-second expiry; a failed send never grants or extends consent. There is no
 blocking retry or unbounded packet queue. Actual TLS write errors/pending writes
 still terminate the context rather than reusing a different SCTP buffer.
-Audio sends continue returning the actual transmission error. SCTP restart/reset is
-unsupported and requires a fresh peer. Send paths enforce consent expiry even
+Audio sends return the actual transmission error. After a failed send, the
+owner can poll `peer_connection_retry_audio()` before submitting the next frame.
+Only temporary local UDP queue rejection qualifies. At most two retries reuse
+the exact protected datagram in the encoder buffer, at 4 and 12 ms or the
+next eligible poll. The retry expires at 20 ms, on a new audio send, or on
+loss of consent. It returns 1 while pending, 0 on success and -1 when no
+retry remains. No packet accepted by the socket is retransmitted.
+
+SCTP restart/reset requires a fresh peer. Send paths enforce consent expiry even
 between polls, but timely polling is still required for receiving revocations.
 A non-POSIX port must implement those facilities and validate usrsctp's platform
 configuration. Hardware entropy, thread constraints, memory/CPU limits, and

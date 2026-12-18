@@ -24,7 +24,9 @@ namespace {
 constexpr int CONTENT_HEIGHT = 176, LINE_WIDTH = 292;
 constexpr uint32_t STANDBY_COLOR = 0xC1AE88;
 const lv_font_t *caption_font = &live_font_22;
-bool control_large = false;
+bool control_large = false, hardware_key = false;
+lv_obj_t *power_hint;
+uint32_t hint_color = UINT32_MAX;
 uint32_t button_color = UINT32_MAX;
 struct DisplayProfile {
   uint32_t user, assistant, start, stop;
@@ -128,7 +130,7 @@ void press(lv_event_t *) {
 void reveal_controls(lv_event_t *) {
   controls_until_us = esp_timer_get_time() + 7000000;
   // This callback already owns the LVGL lock: no extra main-loop round trip.
-  show(button, true);
+  show(button, !hardware_key);
 }
 void movie_rendered(lv_event_t *event) {
   auto *display = static_cast<lv_display_t *>(lv_event_get_target(event));
@@ -210,7 +212,8 @@ void render_captions() {
   revision = snapshot.revision;
 }
 } // namespace
-void view_init(const char *title) {
+void view_init(const char *title, bool power_control) {
+  hardware_key = power_control;
   bsp_display_cfg_t config{};
   config.lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
   config.lvgl_port_cfg.task_priority = 3;
@@ -258,6 +261,11 @@ void view_init(const char *title) {
   lv_obj_add_event_cb(button, press, LV_EVENT_CLICKED, nullptr);
   button_text = label(button, 0, 0, LV_SIZE_CONTENT, profile->start);
   lv_obj_center(button_text);
+  if (hardware_key) {
+    show(button, false);
+    power_hint = label(screen, 12, 202, 228, profile->start);
+    lv_obj_set_style_text_font(power_hint, &live_font_16, 0);
+  }
   session_badge = area(screen, 243, 193, 74, 40);
   lv_obj_set_clickable(session_badge, false);
   session_badge_dot = area(session_badge, 0, 17, 6, 6);
@@ -373,7 +381,25 @@ void view_update() {
   const bool conversation_visible = transcripts && !shown_photo;
   show(captions, conversation_visible);
   show(usage, final && !movie);
-  show(button, controls || shown_photo || !movie);
+  show(button, !hardware_key && (controls || shown_photo || !movie));
+  if (hardware_key) {
+    show(power_hint, !shown_photo);
+    const char *hint = "";
+    if (state.busy) {
+      hint = state.video_active ? "Camera on  /  Power to stop"
+             : state.standby    ? "Speak to wake  /  Power stops"
+                                : "Power to stop";
+    } else if (wifi_ready()) {
+      hint =
+          state.instant_ready ? "Ready  /  Power to start" : "Power to start";
+    }
+    text(power_hint, hint);
+    const uint32_t color = state.video_active ? profile->user : 0x9DAAB3;
+    if (hint_color != color) {
+      lv_obj_set_style_text_color(power_hint, lv_color_hex(color), 0);
+      hint_color = color;
+    }
+  }
   text(status_label, status);
   show(session_badge, conversation_visible);
   if (conversation_visible) {

@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,6 +14,7 @@ extern "C" {
  * be serialized by the application. Callbacks may use getters, but must queue
  * mutations until they return. All callback pointers are borrowed for the call.
  */
+#define LIVE_DEFAULT_MODEL "gpt-live-1.2"
 #define LIVE_MAX_JSON_BYTES 16384
 #define LIVE_MAX_SDP_BYTES 8192
 #define LIVE_MAX_COMMENTARY_BYTES 256
@@ -49,7 +51,7 @@ typedef void (*live_event_fn)(void *context, const char *type, const char *json,
                               size_t length);
 
 typedef struct {
-  const char *model;           /* Required, at most 127 bytes. */
+  const char *model;           /* NULL selects LIVE_DEFAULT_MODEL. */
   const char *instructions;    /* Optional, at most 4096 bytes. */
   const char *voice;           /* Optional, at most 63 bytes. */
   const char *responses_model; /* Optional: selects Responses delegation. */
@@ -94,6 +96,20 @@ live_result_t live_session_offer(live_session_t *session, const char *sdp,
 live_result_t live_session_answer(live_session_t *session, int http_status,
                                   const char *json, size_t length,
                                   char *sdp_out, size_t capacity);
+
+/* Instant Connect uses the same offer body at POST /v1/live/connections.
+ * Hold the peer and answer without starting ICE until the user starts.
+ * The ticket is single use. Discard it on network change or before expiry.
+ * Its ID is NOT a session ID. The authenticated session.started event binds
+ * the session ID after activation. */
+typedef struct {
+  char id[512];
+  int64_t expires_at; /* Unix seconds. */
+} live_connection_t;
+live_result_t live_connection_answer(live_session_t *session, int http_status,
+                                     const char *json, size_t length,
+                                     char *sdp_out, size_t capacity,
+                                     live_connection_t *ticket);
 
 /* Feed one complete data-channel JSON message. Unknown events are forwarded
  * unchanged. Commands require session.started; do not send session.start on

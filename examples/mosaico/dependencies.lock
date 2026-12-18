@@ -93,7 +93,7 @@ dependencies:
     component_hash: 46b686fd0599aed21fee222c249744f05eed28d8e62446bcc83b6b50bcc390e0
     dependencies: []
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.1.0
   espressif/esp_audio_codec:
@@ -322,7 +322,7 @@ dependencies:
       require: private
       version: '>=5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.0.0
   espressif/esp_tinyusb:
@@ -665,12 +665,14 @@ direct_dependencies:
 - espressif/bq27220
 - espressif/button
 - espressif/cjson
+- espressif/dhara
 - espressif/esp_audio_codec
 - espressif/esp_codec_dev
 - espressif/esp_lcd_co5300
 - espressif/esp_lcd_touch_cst9220
 - espressif/esp_lv_decoder
 - espressif/esp_lvgl_adapter
+- espressif/esp_sccb_intf
 - espressif/esp_tinyusb
 - espressif/esp_video
 - espressif/freetype
@@ -685,6 +687,6 @@ direct_dependencies:
 - idf
 - lvgl/lvgl
 - mosaico_module_mgr
-manifest_hash: 4a29ef1f884af807e41685b85995def0ae8a9f053b787d0ce468f8fa06f71c74
+manifest_hash: 1e8bbd3981291667d9eb1c8c6389d81beba621617d2ec66427279887f752ef16
 target: esp32s31
 version: 3.0.0

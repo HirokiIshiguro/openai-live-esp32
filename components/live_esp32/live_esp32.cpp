@@ -1,11 +1,13 @@
 #include "live_esp32.h"
 #include "client_tools.hpp"
 #include "https_transport.hpp"
+#include "instant_connect.hpp"
 #include "playout.hpp"
 #include "preconnect.hpp"
 #include "startup_greeting.hpp"
 #include "transcript.hpp"
 #include "usage.hpp"
+#include <ctime>
 
 #include <algorithm>
 #include <atomic>
@@ -105,11 +107,34 @@ constexpr const char *STARTUP_NAMES[] = {
     "session_started", "first_audio_rx", "first_playback"};
 static_assert(sizeof(STARTUP_NAMES) / sizeof(STARTUP_NAMES[0]) ==
               LIVE_STARTUP_STAGE_COUNT);
-std::string offer;
+std::string offer, pending_answer;
+live_https::Ticket ticket;
+bool preparing = false; // Only accessed on the controller task.
+std::atomic<bool> instant_ready{false}, instant_pending{false};
+int64_t retry_instant_at = 0;
 void *encoder = nullptr, *decoder = nullptr;
 void error(const char *text);
 
-enum class PhotoPhase { idle, reserved, queued, ready };
+enum class PhotoPhase {
+  idle,
+  reserved,
+  queued,
+  ready,
+  video_queued,
+  video_ready
+};
+// Serialized with snapshots and head movements. The phase hands ownership of
+// one bounded buffer back to the peer task. Never build a camera backlog.
+struct VideoJob {
+  std::atomic<unsigned> epoch{0};
+  std::atomic<bool> release{false};
+  unsigned scheduled = 0;
+  int64_t next_us = 0;
+  uint8_t *frame = nullptr;
+  size_t length = 0;
+  esp_err_t result = ESP_FAIL;
+  bool active = false;
+} video;
 std::atomic<PhotoPhase> photo_phase{PhotoPhase::idle};
 TaskHandle_t photo_task = nullptr;
 struct BatchDeleter {
@@ -146,6 +171,27 @@ bool tool_cancelled(void *context) {
 void photo_worker(void *) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    if (video.release.exchange(false))
+      config.video_close(config.context);
+    if (photo_phase.load() == PhotoPhase::video_queued) {
+      video.result = ESP_ERR_INVALID_STATE;
+      video.length = 0;
+      if (!stop && !failed && !muted && video.scheduled == video.epoch.load()) {
+        // Reuse one output buffer for the entire awake interval, including
+        // samples that ultimately need no transmission.
+        if (!video.frame)
+          video.frame = static_cast<uint8_t *>(heap_caps_aligned_alloc(
+              16, PEER_MAX_VIDEO_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        video.result =
+            video.frame
+                ? config.capture_video(config.context, video.frame,
+                                       PEER_MAX_VIDEO_BYTES, &video.length)
+                : ESP_ERR_NO_MEM;
+      }
+      photo_phase = PhotoPhase::video_ready;
+      xSemaphoreGive(control_wake);
+      continue;
+    }
     if (photo_phase.load() != PhotoPhase::queued)
       continue;
     const int64_t began = esp_timer_get_time();
@@ -224,8 +270,66 @@ void publish_photo_job() {
   xTaskNotifyGive(photo_task);
 }
 
+void service_video(bool awake) {
+  if (!config.capture_video)
+    return;
+  const bool enabled = awake && !stop && !failed && !muted;
+  if (enabled != video.active) {
+    video.active = enabled;
+    ++video.epoch;
+    video.next_us = 0;
+    if (!enabled) {
+      peer_connection_cancel_video(peer);
+      if (config.video_close) {
+        video.release = true;
+        xTaskNotifyGive(photo_task);
+      }
+    }
+    portENTER_CRITICAL(&status_lock);
+    status.video_active = enabled;
+    portEXIT_CRITICAL(&status_lock);
+    ESP_LOGI(TAG, "Camera %s", enabled ? "live" : "off");
+  }
+  // Only the controller can queue video. Leave the worker's buffer alone
+  // until it has published the result, even if Stop happened mid-frame.
+  const auto phase = photo_phase.load();
+  if (!enabled && phase != PhotoPhase::video_queued && video.frame) {
+    free(video.frame);
+    video.frame = nullptr;
+  }
+  if (phase == PhotoPhase::video_ready) {
+    if (enabled && video.scheduled == video.epoch.load()) {
+      if (video.result == ESP_OK && !video.length) {
+        portENTER_CRITICAL(&status_lock);
+        ++status.video_frames_skipped;
+        portEXIT_CRITICAL(&status_lock);
+      } else if (video.result != ESP_OK ||
+                 video.length > PEER_MAX_VIDEO_BYTES ||
+                 peer_connection_send_video(peer, video.frame, video.length)) {
+        ESP_LOGW(TAG, "Camera frame dropped: capture=%s bytes=%u",
+                 esp_err_to_name(video.result), unsigned(video.length));
+        portENTER_CRITICAL(&status_lock);
+        ++status.video_errors;
+        portEXIT_CRITICAL(&status_lock);
+      }
+    }
+    photo_phase = PhotoPhase::idle;
+    // A slow camera must leave a scheduling turn for any pending board tool.
+    return;
+  }
+  if (!enabled || esp_timer_get_time() < video.next_us)
+    return;
+  auto expected = PhotoPhase::idle;
+  if (!photo_phase.compare_exchange_strong(expected, PhotoPhase::reserved))
+    return;
+  video.next_us = esp_timer_get_time() + 1000000;
+  video.scheduled = video.epoch.load();
+  photo_phase = PhotoPhase::video_queued;
+  xTaskNotifyGive(photo_task);
+}
+
 void service_photos() {
-  if (!photo_task)
+  if (!photo_batch)
     return;
   if (photo_phase.load() == PhotoPhase::ready) {
     auto &job = photo_job;
@@ -314,6 +418,8 @@ void service_photos() {
 }
 
 void mark_startup(live_startup_stage_t stage) {
+  if (preparing)
+    return;
   const uint32_t elapsed = (esp_timer_get_time() - startup_origin_us) / 1000;
   portENTER_CRITICAL(&status_lock);
   const bool first =
@@ -327,13 +433,18 @@ void mark_startup(live_startup_stage_t stage) {
 }
 
 void message(const char *text) {
+  if (preparing) {
+    ESP_LOGI(TAG, "Instant Connect: %s", text);
+    return;
+  }
   portENTER_CRITICAL(&status_lock);
   snprintf(status.status, sizeof(status.status), "%s", text);
   portEXIT_CRITICAL(&status_lock);
   ESP_LOGI(TAG, "%s", text);
 }
 void error(const char *text) {
-  failed = true;
+  if (!preparing)
+    failed = true;
   message(text);
 }
 
@@ -368,6 +479,12 @@ void event(void *, const char *type, const char *json, size_t length) {
     cJSON *root = cJSON_ParseWithLength(json, length);
     publish_usage(type, root);
     cJSON_Delete(root);
+    portENTER_CRITICAL(&status_lock);
+    snprintf(status.session_id, sizeof(status.session_id), "%s",
+             live_session_id(session));
+    portEXIT_CRITICAL(&status_lock);
+    ESP_LOGI(TAG, "session_id=%s model=%s", live_session_id(session),
+             config.model);
     mark_startup(LIVE_STARTUP_SESSION_STARTED);
     inference_status();
   } else if (!strcmp(type, "session.paused") ||
@@ -750,28 +867,41 @@ void log_playout() {
 
 // The portable peer and SCTP timers have exactly one owning task. Capture and
 // playback only exchange bounded queues with it; they never enter the stack.
-void send_queued_audio() {
+void send_queued_audio(bool &retrying) {
   // A successful queue receive copies the entire Packet; a failed receive
   // exits before inspecting it. Do not clear 1.5 KiB on every empty poll.
   Packet packet;
   for (unsigned i = 0; i < 4 && connected && audio_running; ++i) {
-    if (xQueueReceive(tx, &packet, 0) != pdTRUE)
+    if (!retrying && xQueueReceive(tx, &packet, 0) != pdTRUE)
       break;
     int64_t send_start = esp_timer_get_time();
-    const int result = peer_connection_send_audio_at(
-        peer, packet.data, packet.size, packet.capture_timestamp);
+    int result = 0;
+    if (!retrying) {
+      result = peer_connection_send_audio_at(
+          peer, packet.data, packet.size, packet.capture_timestamp);
+    }
+    // A rejected UDP write may still fit within this frame's 20 ms. Leave
+    // later captures in the queue and keep polling ICE, audio and control.
+    const bool retry = retrying || result < 0;
+    if (retry)
+      result = peer_connection_retry_audio(peer);
     uint32_t send_us = esp_timer_get_time() - send_start;
     portENTER_CRITICAL(&status_lock);
     status.peer_send_max_us = std::max(status.peer_send_max_us, send_us);
     if (send_us > 20000)
       ++status.peer_send_over_20ms;
-    if (!result)
+    if (!result) {
       ++status.sent_packets;
-    else {
+      if (retry)
+        ++status.send_recovered;
+    } else if (result < 0) {
       ++status.dropped_packets;
       ++status.send_errors;
     }
     portEXIT_CRITICAL(&status_lock);
+    retrying = result > 0;
+    if (retrying)
+      break;
   }
 }
 
@@ -809,19 +939,13 @@ esp_transport_handle_t take_preconnection() {
   return live_https::wrap(tls);
 }
 
-bool signal() {
-  message("Creating Live session");
-  std::vector<char> body(LIVE_MAX_JSON_BYTES + 1),
-      answer(LIVE_MAX_JSON_BYTES + 1), sdp(LIVE_MAX_SDP_BYTES + 1);
-  if (live_session_offer(session, offer.c_str(), body.data(), body.size()) !=
-      LIVE_OK) {
-    error("Could not serialize SDP");
-    return false;
-  }
+bool https_offer(const std::vector<char> &body, std::vector<char> &answer,
+                 size_t &received, int &code) {
   esp_http_client_config_t http{};
-  http.url = "https://api.openai.com/v1/live/sessions";
+  http.url = preparing ? "https://api.openai.com/v1/live/connections"
+                       : "https://api.openai.com/v1/live/sessions";
   http.crt_bundle_attach = esp_crt_bundle_attach;
-  http.timeout_ms = 30000;
+  http.timeout_ms = preparing ? 6000 : 30000;
   http.buffer_size = 4096;
   http.buffer_size_tx = 4096;
   http.event_handler = [](esp_http_client_event_t *event) -> esp_err_t {
@@ -831,9 +955,9 @@ bool signal() {
   };
   // Never forward a project key to a redirect target.
   http.disable_auto_redirect = true;
-  auto warm_transport = take_preconnection();
+  auto warm_transport = preparing ? nullptr : take_preconnection();
   http.transport = warm_transport;
-  if (stop) {
+  if (!preparing && stop) {
     if (warm_transport)
       esp_transport_destroy(warm_transport);
     return false;
@@ -874,7 +998,8 @@ bool signal() {
       result = ESP_ERR_NO_MEM;
   }
   portENTER_CRITICAL(&status_lock);
-  status.https_preconnected = warm_transport && result == ESP_OK;
+  if (!preparing)
+    status.https_preconnected = warm_transport && result == ESP_OK;
   portEXIT_CRITICAL(&status_lock);
   int sent = 0;
   while (result == ESP_OK && sent < body_length) {
@@ -887,7 +1012,7 @@ bool signal() {
   }
   if (result == ESP_OK)
     mark_startup(LIVE_STARTUP_REQUEST_SENT);
-  int total = 0, code = 0;
+  int total = 0;
   if (result == ESP_OK && esp_http_client_fetch_headers(client) >= 0) {
     mark_startup(LIVE_STARTUP_RESPONSE_HEADERS);
     code = esp_http_client_get_status_code(client);
@@ -914,13 +1039,61 @@ bool signal() {
   std::fill(bearer.begin(), bearer.end(), '\0');
   ESP_LOGI(TAG, "Live HTTP %d, response bytes=%d", code, total);
   if (result != ESP_OK || code != 201) {
-    ESP_LOGE(TAG, "Creation failed: %.*s", std::min(total, 1800),
-             answer.data());
+    // Do not print partial SDP, ticket IDs or credentials in an error body.
+    bool unavailable = false;
+    if (result == ESP_OK && code >= 400) {
+      cJSON *root = cJSON_ParseWithLength(answer.data(), total);
+      const auto *reason = cJSON_GetObjectItemCaseSensitive(
+          cJSON_GetObjectItemCaseSensitive(root, "error"), "code");
+      if (cJSON_IsString(reason)) {
+        unavailable = !strcmp(reason->valuestring, "model_not_found");
+        ESP_LOGE(TAG, "Live API rejected request: %.80s", reason->valuestring);
+      }
+      cJSON_Delete(root);
+    }
     char message_text[96];
     snprintf(message_text, sizeof(message_text),
              "Live request failed (HTTP %d)", code);
-    error(message_text);
+    error(unavailable ? "Check Live model access" : message_text);
     return false;
+  }
+  received = total;
+  return true;
+}
+
+bool signal(uint32_t network) {
+  message("Creating Live session");
+  std::vector<char> body(LIVE_MAX_JSON_BYTES + 1),
+      answer(LIVE_MAX_JSON_BYTES + 1), sdp(LIVE_MAX_SDP_BYTES + 1);
+  if (live_session_offer(session, offer.c_str(), body.data(), body.size()) !=
+      LIVE_OK) {
+    error("Could not serialize SDP");
+    return false;
+  }
+  int code = 0;
+  size_t total = 0;
+  if (config.exchange_sdp) {
+    if (config.exchange_sdp(config.context, preparing, body.data(),
+                            answer.data(), LIVE_MAX_JSON_BYTES, &total,
+                            &code) != ESP_OK ||
+        !total || total > LIVE_MAX_JSON_BYTES || code != 201) {
+      error("Application signaling failed");
+      return false;
+    }
+  } else if (!https_offer(body, answer, total, code))
+    return false;
+  if (preparing) {
+    live_connection_t response{};
+    if (live_connection_answer(session, code, answer.data(), total, sdp.data(),
+                               sdp.size(), &response) != LIVE_OK) {
+      error("Invalid Live connection ticket");
+      return false;
+    }
+    ticket.set(network, response.expires_at, esp_timer_get_time());
+    pending_answer = sdp.data();
+    // Applying the remote description starts the ICE timeout. Defer that
+    // and the first ICE packet until the explicit Start action.
+    return true;
   }
   if (live_session_answer(session, code, answer.data(), total, sdp.data(),
                           sdp.size()) != LIVE_OK) {
@@ -933,8 +1106,14 @@ bool signal() {
   portEXIT_CRITICAL(&status_lock);
   ESP_LOGI(TAG, "session_id=%s model=%s", live_session_id(session),
            config.model);
-  if (peer_connection_set_remote_description_n(
-          peer, sdp.data(), strlen(sdp.data()), SDP_TYPE_ANSWER)) {
+  pending_answer = sdp.data();
+  return true;
+}
+
+bool activate() {
+  if (peer_connection_set_remote_description_n(peer, pending_answer.data(),
+                                               pending_answer.size(),
+                                               SDP_TYPE_ANSWER)) {
     error("SDP answer rejected");
     return false;
   }
@@ -1008,43 +1187,7 @@ bool open_audio() {
   return true;
 }
 
-void run_session() {
-  ESP_LOGI(TAG,
-           "resources phase=before heap=%lu internal=%lu largest=%lu tasks=%u",
-           (unsigned long)esp_get_free_heap_size(),
-           (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-           (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-           uxTaskGetNumberOfTasks());
-  failed = false;
-  muted = false;
-  connected = false;
-  channel_open = false;
-  first_audio_received = false;
-  if (photo_batch)
-    photo_batch->clear();
-  ++tool_epoch;
-  photo_attempts = tool_attempts = 0;
-  startup_origin_us = requested_at_us;
-  stream_id = 0;
-  offer.clear();
-  usage.reset(config.model, config.responses_model);
-  portENTER_CRITICAL(&status_lock);
-  status = {};
-  status.tool_busy = photo_phase.load() != PhotoPhase::idle;
-  status.photo_busy = false; // An active diagnostic owns the Start gate.
-  status.usage = usage.snapshot;
-  live_captions::clear(transcripts);
-  status.transcript_revision = transcripts.revision;
-  status.busy = true;
-  status.network_required = true;
-  status.startup_available = true;
-  std::fill_n(status.startup_ms, LIVE_STARTUP_STAGE_COUNT, UINT32_MAX);
-  portEXIT_CRITICAL(&status_lock);
-  mark_startup(LIVE_STARTUP_CONTROL);
-  xQueueReset(tx);
-  xQueueReset(rx);
-  message("Preparing voice");
-  bool audio_claimed = false;
+bool prepare_transport(uint32_t network) {
   live_config_t cfg{};
   cfg.model = config.model;
   cfg.responses_model = config.responses_model;
@@ -1075,21 +1218,22 @@ void run_session() {
   cfg.on_event = event;
   if (live_session_create(&cfg, &session) != LIVE_OK) {
     error("Session allocation failed");
-    goto cleanup;
+    return false;
   }
   {
     if (!acquire_peer_runtime()) {
       error("Peer runtime initialization failed");
-      goto cleanup;
+      return false;
     }
     PeerConfiguration pc{};
     pc.audio_codec = CODEC_OPUS;
+    pc.video_codec = config.capture_video ? CODEC_H264 : CODEC_NONE;
     pc.datachannel = DATA_CHANNEL_STRING;
     pc.onaudiotrack = on_audio;
     peer = peer_connection_create(&pc);
     if (!peer) {
       error("Peer allocation failed");
-      goto cleanup;
+      return false;
     }
     peer_connection_oniceconnectionstatechange(peer, on_state);
     peer_connection_ondatachannel(peer, on_data, on_sctp_open, on_sctp_close);
@@ -1097,13 +1241,122 @@ void run_session() {
     const char *sdp_offer = peer_connection_create_offer(peer);
     if (!sdp_offer || !*sdp_offer) {
       error("Could not create WebRTC offer");
-      goto cleanup;
+      return false;
     }
     offer = sdp_offer;
-    int64_t deadline;
+
     mark_startup(LIVE_STARTUP_OFFER_READY);
-    if (stop || !signal())
+    return (preparing || !stop) && signal(network);
+  }
+}
+void clear_signaling() {
+  std::fill(pending_answer.begin(), pending_answer.end(), 0);
+  pending_answer.clear();
+  std::fill(offer.begin(), offer.end(), 0);
+  offer.clear();
+  ticket = {};
+}
+void discard_preparation() {
+  instant_ready = false;
+  clear_signaling();
+  if (peer) {
+    peer_connection_destroy(peer);
+    peer = nullptr;
+  }
+  release_peer_runtime();
+  if (session) {
+    live_session_destroy(session);
+    session = nullptr;
+  }
+}
+bool prepared() {
+  return config.instant_connect && preconnect_enabled &&
+         !pending_answer.empty() &&
+         ticket.usable(network_generation.load(), time(nullptr),
+                       esp_timer_get_time());
+}
+void idle_instant() {
+  if (prepared())
+    return;
+  discard_preparation();
+  const uint32_t network = network_generation.load();
+  const auto now = esp_timer_get_time();
+  if (!(network & 1u) || now < retry_instant_at || starting)
+    return;
+  preparing = true;
+  instant_pending = true;
+  const bool ok = prepare_transport(network) && prepared();
+  preparing = false;
+  instant_pending = false;
+  if (ok) {
+    ESP_LOGI(TAG, "Instant Connect ready in %lld ms (ICE idle)",
+             (esp_timer_get_time() - now) / 1000);
+    instant_ready = true;
+    retry_instant_at = 0;
+  } else {
+    discard_preparation();
+    retry_instant_at = esp_timer_get_time() + 60000000;
+    ESP_LOGW(TAG, "Instant Connect unavailable; ordinary signaling on Start");
+  }
+}
+
+void run_session() {
+  ESP_LOGI(TAG,
+           "resources phase=before heap=%lu internal=%lu largest=%lu tasks=%u",
+           (unsigned long)esp_get_free_heap_size(),
+           (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+           uxTaskGetNumberOfTasks());
+  failed = false;
+  muted = false;
+  connected = false;
+  channel_open = false;
+  first_audio_received = false;
+  if (photo_batch)
+    photo_batch->clear();
+  ++tool_epoch;
+  photo_attempts = tool_attempts = 0;
+  startup_origin_us = requested_at_us;
+  stream_id = 0;
+  usage.reset(config.model, config.responses_model);
+  portENTER_CRITICAL(&status_lock);
+  status = {};
+  const auto phase = photo_phase.load();
+  status.tool_busy = phase == PhotoPhase::queued ||
+                     phase == PhotoPhase::ready ||
+                     phase == PhotoPhase::reserved;
+  status.photo_busy = false; // An active diagnostic owns the Start gate.
+  status.usage = usage.snapshot;
+  live_captions::clear(transcripts);
+  status.transcript_revision = transcripts.revision;
+  status.busy = true;
+  status.network_required = true;
+  status.startup_available = true;
+  std::fill_n(status.startup_ms, LIVE_STARTUP_STAGE_COUNT, UINT32_MAX);
+  portEXIT_CRITICAL(&status_lock);
+  mark_startup(LIVE_STARTUP_CONTROL);
+  xQueueReset(tx);
+  xQueueReset(rx);
+  message("Preparing voice");
+  bool audio_claimed = false;
+  bool retrying_audio = false;
+  const bool use_ticket = prepared();
+  if (!use_ticket) {
+    discard_preparation();
+    if (!prepare_transport(network_generation.load()))
       goto cleanup;
+  } else {
+    instant_ready = false;
+    portENTER_CRITICAL(&status_lock);
+    status.instant_used = true;
+    portEXIT_CRITICAL(&status_lock);
+    ESP_LOGI(TAG, "Instant Connect activating prepared answer");
+  }
+  {
+    int64_t deadline;
+    if (stop || !activate())
+      goto cleanup;
+    clear_signaling();
     // audio_close tolerates a failed acquisition; the board adapter tracks
     // ownership.
     audio_claimed = true;
@@ -1129,10 +1382,14 @@ void run_session() {
           ++status.control_cycle_over_20ms;
         portEXIT_CRITICAL(&status_lock);
       }
+      if (video.active && (stop || muted))
+        service_video(false);
       if (peer_connection_loop(peer) < 0)
         failed = true;
-      send_queued_audio();
+      send_queued_audio(retrying_audio);
       service_photos();
+      service_video(live_session_state(session) == LIVE_ACTIVE &&
+                    !live_session_in_standby(session) && !closing);
       if (!ice_recorded) {
         PeerConnectionStats stats{};
         peer_connection_get_stats(peer, &stats);
@@ -1205,6 +1462,18 @@ void run_session() {
         report_at = esp_timer_get_time() + 5000000;
         PeerConnectionStats stats{};
         peer_connection_get_stats(peer, &stats);
+        if (config.capture_video) {
+          portENTER_CRITICAL(&status_lock);
+          status.video_frames_sent = stats.video_frames_sent;
+          portEXIT_CRITICAL(&status_lock);
+          ESP_LOGI(
+              TAG,
+              "video sent=%lu skipped=%lu capture_errors=%lu send_errors=%lu",
+              (unsigned long)stats.video_frames_sent,
+              (unsigned long)s.video_frames_skipped,
+              (unsigned long)s.video_errors,
+              (unsigned long)stats.video_send_errors);
+        }
         ESP_LOGI(
             TAG,
             "portable rx_rejected=%llu seq_gaps=%lu reordered=%lu "
@@ -1222,11 +1491,12 @@ void run_session() {
             (unsigned long)s.playback_wait_timeouts);
         ESP_LOGI(
             TAG,
-            "audio detail tx_drop=%lu rx_drop=%lu send_err=%lu "
+            "audio detail tx_drop=%lu rx_drop=%lu send_err=%lu recovered=%lu "
             "poll_max_us=%lu poll_slow=%lu tx_depth=%u rx_depth=%u "
             "send_max_us=%lu send_slow=%lu",
             (unsigned long)s.tx_queue_drops, (unsigned long)s.rx_queue_drops,
-            (unsigned long)s.send_errors, (unsigned long)s.peer_poll_max_us,
+            (unsigned long)s.send_errors, (unsigned long)s.send_recovered,
+            (unsigned long)s.peer_poll_max_us,
             (unsigned long)s.peer_poll_over_20ms, uxQueueMessagesWaiting(tx),
             uxQueueMessagesWaiting(rx), (unsigned long)s.peer_send_max_us,
             (unsigned long)s.peer_send_over_20ms);
@@ -1243,6 +1513,30 @@ void run_session() {
     }
   }
 cleanup:
+  if (retrying_audio) {
+    portENTER_CRITICAL(&status_lock);
+    ++status.dropped_packets;
+    ++status.send_errors;
+    portEXIT_CRITICAL(&status_lock);
+  }
+  service_video(false);
+  if (peer && config.capture_video) {
+    PeerConnectionStats stats{};
+    peer_connection_get_stats(peer, &stats);
+    portENTER_CRITICAL(&status_lock);
+    status.video_frames_sent = stats.video_frames_sent;
+    status.video_errors += stats.video_send_errors;
+    portEXIT_CRITICAL(&status_lock);
+    ESP_LOGI(
+        TAG,
+        "video final sent=%lu errors=%lu skipped=%lu packets=%lu bytes=%llu",
+        (unsigned long)stats.video_frames_sent,
+        (unsigned long)status.video_errors,
+        (unsigned long)status.video_frames_skipped,
+        (unsigned long)stats.video_packets_sent,
+        (unsigned long long)stats.video_bytes_sent);
+  }
+  clear_signaling();
   if (photo_batch)
     photo_batch->clear();
   ++tool_epoch;
@@ -1261,6 +1555,12 @@ cleanup:
   if (!release_peer_runtime())
     error("Peer shutdown incomplete");
   if (session) {
+    if (use_ticket && !stop && failed && !*live_session_id(session)) {
+      // Preparation can succeed before model access is checked. A subsequent
+      // manual Start can use normal signaling for an actionable HTTP error.
+      retry_instant_at = esp_timer_get_time() + 60000000;
+      message("Live did not start - press again to retry");
+    }
     bool finalized = live_session_finalized(session);
     ESP_LOGI(TAG, "session finished id=%s finalized=%d",
              live_session_id(session), finalized);
@@ -1487,11 +1787,14 @@ void jitter_diagnostic() {
 void control(void *) {
   for (;;) {
     service_photos();
+    service_video(false);
     if (request_pending.exchange(false)) {
       // Keep active media/control work above the display. Idle TLS can spend a
       // long time inside a single crypto step, so it uses a lower priority
       // below.
       vTaskPrioritySet(nullptr, 6);
+      if (test_peer || test_jitter || test_audio)
+        discard_preparation();
       if (test_peer) {
         preconnection.clear();
         publish_preconnect();
@@ -1537,9 +1840,16 @@ void control(void *) {
         run_session();
     } else {
       vTaskPrioritySet(nullptr, 2);
+      if (config.instant_connect && preconnect_enabled) {
+        idle_instant();
+        xSemaphoreTake(control_wake, pdMS_TO_TICKS(250));
+        continue;
+      }
+      if (instant_ready)
+        discard_preparation();
       const auto previous = preconnection.state;
       preconnection.idle(esp_timer_get_time() / 1000, network_generation.load(),
-                         preconnect_enabled.load());
+                         preconnect_enabled.load() && !config.exchange_sdp);
       if (preconnection.state == PreconnectState::Ready &&
           previous != PreconnectState::Ready)
         ESP_LOGI(TAG, "preconnect ready handshake_ms=%lld",
@@ -1556,8 +1866,11 @@ void control(void *) {
 } // namespace
 
 esp_err_t live_esp32_init(const live_esp32_config_t *cfg) {
-  if (!cfg || !cfg->api_key || !*cfg->api_key || !cfg->model ||
-      !cfg->audio_open || !cfg->audio_close || !cfg->read || !cfg->write)
+  if (!cfg || (!cfg->exchange_sdp && (!cfg->api_key || !*cfg->api_key)) ||
+      (cfg->model && !*cfg->model) || !cfg->audio_open || !cfg->audio_close ||
+      !cfg->read || !cfg->write)
+    return ESP_ERR_INVALID_ARG;
+  if (cfg->video_close && !cfg->capture_video)
     return ESP_ERR_INVALID_ARG;
   if ((cfg->capture_photo || cfg->execute_tool) &&
       (!cfg->responses_model || !*cfg->responses_model))
@@ -1578,6 +1891,8 @@ esp_err_t live_esp32_init(const live_esp32_config_t *cfg) {
       !live_tools::configure(cfg->tools_json, cfg->capture_photo, tools_json))
     return ESP_ERR_INVALID_ARG;
   config = *cfg;
+  if (!config.model)
+    config.model = LIVE_DEFAULT_MODEL;
   if (!tools_json.empty()) {
     void *storage = heap_caps_malloc(sizeof(live_photo::Batch),
                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1604,10 +1919,11 @@ esp_err_t live_esp32_init(const live_esp32_config_t *cfg) {
     photo_batch.reset();
     return ESP_ERR_NO_MEM;
   }
-  if (!tools_json.empty() &&
+  if ((!tools_json.empty() || cfg->capture_video) &&
       xTaskCreatePinnedToCoreWithCaps(
-          photo_worker, "live_tools", 12 * 1024, nullptr, 2, &photo_task, 1,
-          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+          photo_worker, "live_tools",
+          cfg->capture_video ? 32 * 1024 : 12 * 1024, nullptr, 2, &photo_task,
+          1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
     vQueueDeleteWithCaps(tx);
     vQueueDeleteWithCaps(rx);
     vSemaphoreDelete(control_wake);
@@ -1704,7 +2020,12 @@ void live_esp32_mute(bool value) {
     xSemaphoreGive(control_wake);
 }
 void live_esp32_preconnect(bool enabled) {
-  preconnect_enabled = enabled;
+  // A quick disable/re-enable must invalidate an in-flight preparation,
+  // even when both requests arrive before the controller next runs.
+  if (!enabled && preconnect_enabled.exchange(false))
+    network_generation.fetch_add(2u);
+  else if (enabled)
+    preconnect_enabled = true;
   if (initialized)
     xSemaphoreGive(control_wake);
 }
@@ -1726,8 +2047,9 @@ void live_esp32_status(live_esp32_status_t *out) {
   portEXIT_CRITICAL(&status_lock);
   // Expose a queued start immediately, before the controller task runs.
   out->busy = out->busy || starting.load();
-  out->preconnect_ready = preconnect_ready.load();
-  out->preconnect_pending = preconnect_pending.load();
+  out->instant_ready = instant_ready.load();
+  out->preconnect_ready = preconnect_ready.load() || out->instant_ready;
+  out->preconnect_pending = preconnect_pending.load() || instant_pending.load();
 }
 void live_esp32_log_startup(void) {
   live_esp32_status_t snapshot{};

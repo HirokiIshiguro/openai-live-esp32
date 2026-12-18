@@ -1,7 +1,7 @@
 /**
  * @file peer_connection.h
- * @brief Experimental, bounded WebRTC offerer for Opus and ordered data
- * channels.
+ * @brief Experimental, bounded WebRTC offerer for Opus, outbound H.264 and
+ * ordered data channels.
  *
  * Call peer_init first. All peers and APIs, including callbacks and global
  * initialization, must use one owner thread. Poll peer_connection_loop
@@ -19,7 +19,7 @@
  *
  * This is not a drop-in replacement for the complete upstream libpeer API.
  * Legacy enums/functions below are retained for migration: unsupported codecs,
- * video, TURN, trickle ICE, answer generation, and renegotiation fail
+ * inbound video, TURN, trickle ICE, answer generation, and renegotiation fail
  * explicitly. The packet-loss callback is reserved and is not dispatched in
  * this version.
  */
@@ -69,7 +69,7 @@ typedef enum MediaCodec {
   CODEC_NONE = 0,
 
   /* Video */
-  CODEC_H264,
+  CODEC_H264,  /* send only, alongside Opus */
   CODEC_VP8,   // not implemented yet
   CODEC_MJPEG, // not implemented yet
 
@@ -112,6 +112,11 @@ typedef struct PeerConnectionStats {
    * and sequence numbers skipped after the 40 ms reorder deadline. */
   uint32_t rtp_late_dropped, rtp_buffer_dropped, rtp_playout_gaps;
   int ice_connected;
+  uint32_t video_frames_sent, video_send_errors;
+  /* Successful video datagrams, including RTP and SRTP authentication.
+   * Excludes IP, UDP and link overhead. Includes partial frames. */
+  uint32_t video_packets_sent;
+  uint64_t video_bytes_sent;
 } PeerConnectionStats;
 void peer_connection_get_stats(PeerConnection *, PeerConnectionStats *);
 int peer_connection_set_remote_description_n(PeerConnection *, const char *,
@@ -171,6 +176,17 @@ int peer_connection_send_audio(PeerConnection *pc, const uint8_t *packet,
 int peer_connection_send_audio_at(PeerConnection *, const uint8_t *, size_t,
                                   uint32_t capture_timestamp);
 
+/* Optional after a failed audio send. Only a datagram rejected by the local
+ * UDP queue is eligible. Poll from the owner thread: 1 = try again later,
+ * 0 = sent, -1 = no retry possible. A new audio send supersedes it. Never
+ * retries beyond one 20 ms frame or re-encodes/re-protects an RTP packet. */
+int peer_connection_retry_audio(PeerConnection *);
+
+/* Queue one complete Annex B access unit. The peer copies it and sends one
+ * packet per poll. Returns -1 on invalid input, backpressure or lost consent.
+ * Use periodic IDR frames with SPS/PPS. No video retransmission or decoder. */
+#define PEER_MAX_VIDEO_BYTES 65536u
+void peer_connection_cancel_video(PeerConnection *pc);
 int peer_connection_send_video(PeerConnection *pc, const uint8_t *packet,
                                size_t bytes);
 

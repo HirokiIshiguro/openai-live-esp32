@@ -564,11 +564,72 @@ cleanup:
   return failed;
 }
 
+static int test_instant_connect(void) {
+  int failed = 0;
+  fixture_t f = {0};
+  live_config_t config = {.send = send_message,
+                          .context = &f,
+                          .wake_on_speech = true,
+                          .idle_timeout_s = 30};
+  const char ticket_json[] =
+      "{\"id\":\"a-b_C\",\"expires_at\":2000000000,"
+      "\"transport\":{\"type\":\"webrtc\",\"sdp\":\"answer\"}}";
+  live_connection_t ticket = {0};
+  CHECK(live_session_create(&config, &f.session) == LIVE_OK);
+  CHECK(live_session_offer(f.session, offer_sdp, buffer, sizeof(buffer)) ==
+        LIVE_OK);
+  CHECK(strstr(buffer, "\"model\":\"gpt-live-1.2\"") &&
+        strstr(buffer, "\"wake_policy\""));
+  CHECK(!strstr(buffer, "instant_connect"));
+  CHECK(live_session_answer(f.session, 201, ticket_json, strlen(ticket_json),
+                            sdp_buffer,
+                            sizeof(sdp_buffer)) == LIVE_INVALID_JSON);
+  CHECK(live_connection_answer(f.session, 201, answer, strlen(answer),
+                               sdp_buffer, sizeof(sdp_buffer),
+                               &ticket) == LIVE_INVALID_JSON);
+  const char *bad[] = {
+      "\"expires_at\":-1", "\"expires_at\":1.5", "\"expires_at\":1e99",
+      "\"expires_at\":1,\"expires_at\":2", "\"expires_at\":\"123\""};
+  for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+    snprintf(
+        buffer, sizeof(buffer),
+        "{\"id\":\"ok\",%s,\"transport\":{\"type\":\"webrtc\",\"sdp\":\"x\"}}",
+        bad[i]);
+    CHECK(live_connection_answer(f.session, 201, buffer, strlen(buffer),
+                                 sdp_buffer, sizeof(sdp_buffer),
+                                 &ticket) == LIVE_INVALID_JSON);
+  }
+  CHECK(live_connection_answer(f.session, 201, ticket_json, strlen(ticket_json),
+                               sdp_buffer, 1,
+                               &ticket) == LIVE_BUFFER_TOO_SMALL);
+  CHECK(!ticket.id[0] && live_session_state(f.session) == LIVE_SIGNALING);
+  CHECK(live_connection_answer(f.session, 201, ticket_json, strlen(ticket_json),
+                               sdp_buffer, sizeof(sdp_buffer),
+                               &ticket) == LIVE_OK);
+  CHECK(!strcmp(ticket.id, "a-b_C") && ticket.expires_at == 2000000000);
+  CHECK(!strcmp(sdp_buffer, "answer") && !*live_session_id(f.session));
+  CHECK(live_session_state(f.session) == LIVE_WAITING);
+  CHECK(
+      receive(&f, "{\"type\":\"session.started\",\"session\":{\"id\":\"\"}}") ==
+      LIVE_INVALID_JSON);
+  CHECK(receive(&f, started) == LIVE_OK && live_session_in_standby(f.session));
+  CHECK(!strcmp(live_session_id(f.session), "opaque-42"));
+  CHECK(receive(
+            &f,
+            "{\"type\":\"session.started\",\"session\":{\"id\":\"other\"}}") ==
+        LIVE_INVALID_JSON);
+  CHECK(receive(&f, closed) == LIVE_OK && live_session_finalized(f.session));
+cleanup:
+  live_session_destroy(f.session);
+  return failed;
+}
+
 int live_run_tests(bool verbose) {
   const struct {
     const char *name;
     int (*run)(void);
   } tests[] = {
+      {"instant connect", test_instant_connect},
       {"configuration and offer", test_configuration_and_offer},
       {"invalid configuration", test_invalid_configuration},
       {"optional Responses settings", test_responses_defaults},

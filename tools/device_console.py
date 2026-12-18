@@ -25,6 +25,7 @@ def main():
     args.commands.touch(mode=0o600)
     allowed = {
         "live start",
+        "live toggle",
         "live stop",
         "live mute",
         "live unmute",

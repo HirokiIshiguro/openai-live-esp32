@@ -63,7 +63,7 @@ idf.py -C examples/m5stack build
 The preparation tool creates a private credential header and downloads the same
 hash-verified transport dependencies as Waveshare. ESP-IDF installs the board
 components pinned in [`dependencies.lock`](dependencies.lock). `LIVE_MODEL` and
-`LIVE_RESPONSES_MODEL` may be set before preparation; defaults are `gpt-live-1.1`
+`LIVE_RESPONSES_MODEL` may be set before preparation; defaults are `gpt-live-1.2`
 and `gpt-6-luna`, with priority Responses delegation and hosted web search.
 
 Identify the **M5Stack's** USB serial port before flashing. Save the existing
