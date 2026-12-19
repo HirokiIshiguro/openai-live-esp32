@@ -12,6 +12,10 @@
 #include <mbedtls/platform_util.h>
 #include <string.h>
 
+/* RTCP sources other than the RTP source that may keep a libSRTP stream. */
+#ifndef PEER_RTCP_SOURCES
+#define PEER_RTCP_SOURCES 4
+#endif
 struct PeerConnection {
   PeerConfiguration config;
   char stun_urls[5][256];
@@ -26,6 +30,10 @@ struct PeerConnection {
   struct {
     char fingerprint[DTLS_SRTP_FINGERPRINT_LENGTH];
     uint32_t ssrc;
+    /* SSRCs other than ssrc whose RTCP passed authentication. libSRTP keeps a
+       stream for each, so their number is capped. */
+    uint32_t rtcp_ssrcs[PEER_RTCP_SOURCES];
+    unsigned rtcp_ssrc_count;
   } remote;
   PeerConnectionStats stats;
   char *sdp;
@@ -40,6 +48,30 @@ struct PeerConnection {
   void (*onoffer)(char *, void *);
   void (*onloss)(float, uint32_t, void *);
 };
+/* Return whether RTCP from ssrc may reach libSRTP. An authenticated packet
+ * from an unknown SSRC makes libSRTP keep a new stream, so a new SSRC is
+ * allowed only while the table has room. */
+static int rtcp_source_allowed(const PeerConnection *pc, uint32_t ssrc) {
+  if (!ssrc)
+    return 0;
+  if (ssrc == pc->remote.ssrc)
+    return 1;
+  for (unsigned i = 0; i < pc->remote.rtcp_ssrc_count; ++i)
+    if (pc->remote.rtcp_ssrcs[i] == ssrc)
+      return 1;
+  return pc->remote.rtcp_ssrc_count < PEER_RTCP_SOURCES;
+}
+/* Record ssrc after its RTCP passed authentication, since libSRTP now keeps
+ * its stream even if the packet is later refused as malformed. */
+static void rtcp_source_add(PeerConnection *pc, uint32_t ssrc) {
+  if (ssrc == pc->remote.ssrc)
+    return;
+  for (unsigned i = 0; i < pc->remote.rtcp_ssrc_count; ++i)
+    if (pc->remote.rtcp_ssrcs[i] == ssrc)
+      return;
+  if (pc->remote.rtcp_ssrc_count < PEER_RTCP_SOURCES)
+    pc->remote.rtcp_ssrcs[pc->remote.rtcp_ssrc_count++] = ssrc;
+}
 static void transition(PeerConnection *pc, PeerConnectionState state) {
   if (pc->state == state)
     return;
@@ -387,11 +419,18 @@ int peer_connection_loop(PeerConnection *pc) {
     if (rtcp_probe(pc->packet, (size_t)n)) {
       uint32_t ssrc = n >= 8 ? wire_u32(pc->packet + 4) : 0;
       /* RTCP cannot select the audio source: a report sender need not be the
-         RTP sender. Wait for SDP or valid authenticated RTP to bind it. */
-      if (!pc->config.audio_codec || !ssrc || ssrc != pc->remote.ssrc ||
+         RTP sender. Wait for SDP or valid authenticated RTP to bind it. Once
+         it is bound, authenticate RTCP from other SSRCs too: the receiver
+         reports about our RTP may come from another SSRC of the remote peer.
+         libSRTP keeps a stream only for an SSRC whose RTCP passed
+         authentication, and at most PEER_RTCP_SOURCES such SSRCs are let
+         through, so an authenticated peer cannot grow the stream table. */
+      if (!pc->config.audio_codec || !pc->remote.ssrc ||
+          !rtcp_source_allowed(pc, ssrc) ||
           dtls_srtp_decrypt_rtcp_packet(&pc->dtls, pc->packet, &n))
         ++pc->stats.rejected_rtcp;
       else {
+        rtcp_source_add(pc, ssrc);
         if (rtcp_validate(pc->packet, (size_t)n))
           ++pc->stats.rejected_rtcp;
         else

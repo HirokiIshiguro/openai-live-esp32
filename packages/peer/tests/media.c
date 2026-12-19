@@ -61,12 +61,7 @@ static Media make_media(void) {
   delivered = 0;
   return m;
 }
-static void receive_packet(Media *m, uint8_t *p, int size, int rtcp,
-                           int corrupt) {
-  CHECK((rtcp ? srtp_protect_rtcp(m->outgoing, p, &size)
-              : srtp_protect(m->outgoing, p, &size)) == srtp_err_status_ok);
-  if (corrupt)
-    p[size - 1] ^= 1;
+static void send_raw(Media *m, const uint8_t *p, int size) {
   CHECK(udp_socket_sendto(&m->sender, &m->target, p, size) == size);
   fd_set fds;
   FD_ZERO(&fds);
@@ -75,6 +70,14 @@ static void receive_packet(Media *m, uint8_t *p, int size, int rtcp,
   CHECK(select(m->pc->agent.udp_sockets[0].fd + 1, &fds, NULL, NULL,
                &timeout) == 1);
   CHECK(!peer_connection_loop(m->pc));
+}
+static void receive_packet(Media *m, uint8_t *p, int size, int rtcp,
+                           int corrupt) {
+  CHECK((rtcp ? srtp_protect_rtcp(m->outgoing, p, &size)
+              : srtp_protect(m->outgoing, p, &size)) == srtp_err_status_ok);
+  if (corrupt)
+    p[size - 1] ^= 1;
+  send_raw(m, p, size);
 }
 static void rtp(uint8_t *p, uint16_t seq, uint32_t ssrc) {
   memset(p, 0, 128);
@@ -305,6 +308,91 @@ static void rtcp_matrix(void) {
     CHECK((rtcp_validate(p, 16) == 0) == (padding == 4));
   }
 }
+/* A receiver report from an SSRC other than the bound RTP source is
+ * authenticated and accepted, but does not bind the source. A forged tag is
+ * still refused, and before the source is bound no RTCP is accepted. */
+static void rtcp_other_ssrc(void) {
+  Media m = make_media();
+  uint8_t p[128];
+  memset(p, 0, sizeof(p));
+  p[0] = 0x81;
+  p[1] = 201;
+  wire_put16(p + 2, 7);
+  wire_put32(p + 4, 456);
+  receive_packet(&m, p, 32, 1, 0);
+  CHECK(m.pc->stats.rejected_rtcp == 1 && !m.pc->stats.accepted_rtcp);
+  rtp(p, 100, 123);
+  receive_packet(&m, p, 15, 0, 0);
+  CHECK(m.pc->remote.ssrc == 123 && delivered == 1);
+  for (int corrupt = 0; corrupt < 2; ++corrupt) {
+    memset(p, 0, sizeof(p));
+    p[0] = 0x81;
+    p[1] = 201;
+    wire_put16(p + 2, 7);
+    wire_put32(p + 4, 456);
+    receive_packet(&m, p, 32, 1, corrupt);
+  }
+  CHECK(m.pc->stats.accepted_rtcp == 1 && m.pc->stats.rejected_rtcp == 2);
+  CHECK(m.pc->remote.ssrc == 123);
+  close_media(&m);
+}
+static void receiver_report(uint8_t *p, uint32_t ssrc) {
+  memset(p, 0, 128);
+  p[0] = 0x81;
+  p[1] = 201;
+  wire_put16(p + 2, 7);
+  wire_put32(p + 4, ssrc);
+}
+/* Each SSRC whose RTCP passes authentication keeps a libSRTP stream, even when
+ * the report is then refused as malformed. An authenticated peer that keeps
+ * changing the SSRC must not grow the stream table past PEER_RTCP_SOURCES,
+ * while the streams already kept go on accepting reports and refusing
+ * replays. */
+static void rtcp_source_limit(void) {
+  Media m = make_media();
+  uint8_t p[128], replay[128];
+  uint32_t roc;
+  rtp(p, 100, 123);
+  receive_packet(&m, p, 15, 0, 0);
+  CHECK(m.pc->remote.ssrc == 123 && delivered == 1);
+  /* An authenticated but malformed report still uses one place. */
+  receiver_report(p, 1000);
+  p[0] = 0x9f;
+  receive_packet(&m, p, 8, 1, 0);
+  CHECK(m.pc->stats.rejected_rtcp == 1 && !m.pc->stats.accepted_rtcp);
+  CHECK(srtp_get_stream_roc(m.pc->dtls.srtp_in, 1000, &roc) ==
+        srtp_err_status_ok);
+  for (uint32_t i = 1; i < PEER_RTCP_SOURCES; ++i) {
+    receiver_report(p, 1000 + i);
+    receive_packet(&m, p, 32, 1, 0);
+    CHECK(m.pc->stats.accepted_rtcp == i);
+  }
+  CHECK(m.pc->remote.rtcp_ssrc_count == PEER_RTCP_SOURCES);
+  for (uint32_t i = 0; i < 2000; ++i) {
+    receiver_report(p, 5000 + i);
+    receive_packet(&m, p, 32, 1, 0);
+    CHECK(srtp_get_stream_roc(m.pc->dtls.srtp_in, 5000 + i, &roc) ==
+          srtp_err_status_bad_param);
+  }
+  CHECK(m.pc->stats.accepted_rtcp == PEER_RTCP_SOURCES - 1);
+  CHECK(m.pc->stats.rejected_rtcp == 2001);
+  CHECK(m.pc->remote.rtcp_ssrc_count == PEER_RTCP_SOURCES);
+  /* The kept sources and the RTP source still pass, and a replay is refused. */
+  receiver_report(p, 1000 + PEER_RTCP_SOURCES - 1);
+  receive_packet(&m, p, 32, 1, 0);
+  receiver_report(p, 123);
+  receive_packet(&m, p, 32, 1, 0);
+  int size = 32;
+  receiver_report(replay, 1001);
+  CHECK(srtp_protect_rtcp(m.outgoing, replay, &size) == srtp_err_status_ok);
+  send_raw(&m, replay, size);
+  CHECK(m.pc->stats.accepted_rtcp == PEER_RTCP_SOURCES + 2);
+  send_raw(&m, replay, size);
+  CHECK(m.pc->stats.accepted_rtcp == PEER_RTCP_SOURCES + 2);
+  CHECK(m.pc->stats.rejected_rtcp == 2002);
+  CHECK(m.pc->remote.ssrc == 123 && delivered == 1);
+  close_media(&m);
+}
 int main(int argc, char **argv) {
   CHECK(peer_init() == 0);
   if (argc > 1 && atoi(argv[1]) == 4)
@@ -316,6 +404,8 @@ int main(int argc, char **argv) {
       poison(i);
     source_churn();
     compound_padding();
+    rtcp_other_ssrc();
+    rtcp_source_limit();
     receive_lengths();
     rollover();
     rtcp_matrix();

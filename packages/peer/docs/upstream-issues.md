@@ -47,7 +47,8 @@ was also reviewed:
 - C16/C19/C24/C29/C30/C33/C34: offer answering, renegotiation, multiple RTP media,
   video, feedback negotiation and MID-based multi-track routing are outside the
   accepted subset. RTP extension lengths are still validated before skipping.
-- C38: local SSRCs are random and remote SSRC allocation is bounded to one.
+- C38: local SSRCs are random and the remote RTP SSRC is bounded to one.
+  RTCP from other SSRCs (receiver reports) is bounded to `PEER_RTCP_SOURCES`.
   SSRC collision recovery and RTCP BYE-driven source replacement remain unsupported.
 - C13/C18: `ice2` is deliberately not advertised. This is still a limited,
   aggressively nominated ICE implementation, not full RFC 8445 ICE: role-conflict
