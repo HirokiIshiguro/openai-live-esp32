@@ -385,10 +385,12 @@ int peer_connection_loop(PeerConnection *pc) {
     if (n < 1)
       return 0;
     if (rtcp_probe(pc->packet, (size_t)n)) {
-      uint32_t ssrc = n >= 8 ? wire_u32(pc->packet + 4) : 0;
       /* RTCP cannot select the audio source: a report sender need not be the
-         RTP sender. Wait for SDP or valid authenticated RTP to bind it. */
-      if (!pc->config.audio_codec || !ssrc || ssrc != pc->remote.ssrc ||
+         RTP sender. Wait for SDP or valid authenticated RTP to bind it. Once
+         it is bound, authenticate RTCP from any SSRC: the receiver reports
+         about our RTP may come from another SSRC of the remote peer. libSRTP
+         keeps a stream only for an SSRC whose RTCP passed authentication. */
+      if (!pc->config.audio_codec || !pc->remote.ssrc ||
           dtls_srtp_decrypt_rtcp_packet(&pc->dtls, pc->packet, &n))
         ++pc->stats.rejected_rtcp;
       else {

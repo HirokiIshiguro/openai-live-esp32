@@ -305,8 +305,35 @@ static void rtcp_matrix(void) {
     CHECK((rtcp_validate(p, 16) == 0) == (padding == 4));
   }
 }
-int main(int argc, char **argv) {
-  CHECK(peer_init() == 0);
+/* A receiver report from an SSRC other than the bound RTP source is
+ * authenticated and accepted, but does not bind the source. A forged tag is
+ * still refused, and before the source is bound no RTCP is accepted. */
+static void rtcp_other_ssrc(void) {
+  Media m = make_media();
+  uint8_t p[128];
+  memset(p, 0, sizeof(p));
+  p[0] = 0x81;
+  p[1] = 201;
+  wire_put16(p + 2, 7);
+  wire_put32(p + 4, 456);
+  receive_packet(&m, p, 32, 1, 0);
+  CHECK(m.pc->stats.rejected_rtcp == 1 && !m.pc->stats.accepted_rtcp);
+  rtp(p, 100, 123);
+  receive_packet(&m, p, 15, 0, 0);
+  CHECK(m.pc->remote.ssrc == 123 && delivered == 1);
+  for (int corrupt = 0; corrupt < 2; ++corrupt) {
+    memset(p, 0, sizeof(p));
+    p[0] = 0x81;
+    p[1] = 201;
+    wire_put16(p + 2, 7);
+    wire_put32(p + 4, 456);
+    receive_packet(&m, p, 32, 1, corrupt);
+  }
+  CHECK(m.pc->stats.accepted_rtcp == 1 && m.pc->stats.rejected_rtcp == 2);
+  CHECK(m.pc->remote.ssrc == 123);
+  close_media(&m);
+}
+int main(int argc, char **argv) {  CHECK(peer_init() == 0);
   if (argc > 1 && atoi(argv[1]) == 4)
     rtcp_matrix();
   else if (argc > 1)
@@ -316,6 +343,7 @@ int main(int argc, char **argv) {
       poison(i);
     source_churn();
     compound_padding();
+    rtcp_other_ssrc();
     receive_lengths();
     rollover();
     rtcp_matrix();
