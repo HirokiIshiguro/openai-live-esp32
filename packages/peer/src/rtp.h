@@ -6,7 +6,7 @@
 #include "config.h"
 #include "peer_connection.h"
 
-typedef enum { PT_OPUS = 111 } RtpPayloadType;
+typedef enum { PT_OPUS = 111, PT_H264 = 96 } RtpPayloadType;
 
 typedef struct RtpEncoder RtpEncoder;
 typedef struct RtpDecoder RtpDecoder;
@@ -47,6 +47,15 @@ struct RtpEncoder {
   int timestamp_mode; /* 0: unset, 1: implicit 20 ms, 2: capture clock. */
   uint8_t buf[CONFIG_MTU + 128];
 };
+
+/* A single Annex B access unit, advanced one packet at a time. */
+typedef struct {
+  const uint8_t *data;
+  size_t size, pos, end, next;
+  uint8_t header;
+} H264Frame;
+int rtp_h264_begin(H264Frame *, const uint8_t *, size_t);
+int rtp_h264_next(H264Frame *, RtpEncoder *);
 
 int rtp_packet_validate(uint8_t *packet, size_t size);
 int rtp_payload(const uint8_t *, size_t, size_t *, size_t *);

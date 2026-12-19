@@ -136,17 +136,10 @@ static int attribute_syntax(char *attribute) {
   if (colon)
     *colon = 0;
   int valid = token(attribute);
-  const char *values[] = {"group",
-                          "ice-ufrag",
-                          "ice-pwd",
-                          "fingerprint",
-                          "setup",
-                          "tls-id",
-                          "mid",
-                          "rtpmap",
-                          "ssrc",
-                          "sctp-port",
-                          "max-message-size",
+  const char *values[] = {"group",       "ice-ufrag", "ice-pwd",
+                          "fingerprint", "setup",     "tls-id",
+                          "mid",         "rtpmap",    "fmtp",
+                          "ssrc",        "sctp-port", "max-message-size",
                           "candidate"};
   const char *flags[] = {"rtcp-mux",          "ice-mismatch", "sendrecv",
                          "sendonly",          "recvonly",     "inactive",
@@ -161,15 +154,36 @@ static int attribute_syntax(char *attribute) {
     *colon = ':';
   return valid ? 0 : -1;
 }
+/* Accept only the packetization mode and constrained baseline profile we
+ * offered. A missing packetization-mode would mean mode zero (no FU-A). */
+static int h264_fmtp(char *line) {
+  int mode = 0, profile = 0, asymmetry = 0;
+  char *save = NULL;
+  for (char *p = strtok_r(line, ";", &save); p;
+       p = strtok_r(NULL, ";", &save)) {
+    while (*p == ' ')
+      ++p;
+    if (!strcasecmp(p, "packetization-mode=1"))
+      ++mode;
+    else if (!strcasecmp(p, "profile-level-id=42e01f"))
+      ++profile;
+    else if (!strcasecmp(p, "level-asymmetry-allowed=1"))
+      ++asymmetry;
+    else
+      return -1;
+  }
+  return mode == 1 && profile == 1 && asymmetry <= 1 ? 0 : -1;
+}
 int peer_sdp_parse(const char *data, size_t size, PeerSdp *out) {
   if (!data || !out || size < 5 || size >= PEER_SDP_LIMIT ||
       memchr(data, 0, size) || memcmp(data, "v=0\r\n", 5))
     return -1;
   PeerSdp s = {.max_message_size = PEER_MESSAGE_LIMIT};
   int section = 0, bundle_seen = 0, limits_seen = 0;
-  SdpScope scope[3] = {0};
+  SdpScope scope[4] = {0};
+  int h264 = 0, fmtp = 0, video_mux = 0;
   unsigned header = 0;
-  char bundle[70] = {0};
+  char bundle[100] = {0};
   for (size_t pos = 0; pos < size;) {
     const char *lf = memchr(data + pos, '\n', size - pos);
     if (!lf || lf == data + pos || lf[-1] != '\r')
@@ -229,6 +243,11 @@ int peer_sdp_parse(const char *data, size_t size, PeerSdp *out) {
           !strcmp(format, "111") && !strcmp(protocol, "UDP/TLS/RTP/SAVPF")) {
         s.audio = 1;
         section = 1;
+      } else if (!strcmp(kind, "video") && s.audio && !s.video && !s.data &&
+                 !strcmp(format, "96") &&
+                 !strcmp(protocol, "UDP/TLS/RTP/SAVPF")) {
+        s.video = 1;
+        section = 3;
       } else if (!strcmp(kind, "application") && !s.data &&
                  !strcmp(protocol, "UDP/DTLS/SCTP") &&
                  !strcmp(format, "webrtc-datachannel")) {
@@ -272,7 +291,10 @@ int peer_sdp_parse(const char *data, size_t size, PeerSdp *out) {
         return -1;
       scope[section].setup = role;
     } else if (!strncmp(line, "a=mid:", 6)) {
-      char *mid = section == 1 ? s.audio_mid : section == 2 ? s.data_mid : NULL;
+      char *mid = section == 1   ? s.audio_mid
+                  : section == 2 ? s.data_mid
+                  : section == 3 ? s.video_mid
+                                 : NULL;
       if (!mid || mid[0] || !line[6] || strlen(line + 6) > 32 ||
           !token(line + 6))
         return -1;
@@ -281,7 +303,18 @@ int peer_sdp_parse(const char *data, size_t size, PeerSdp *out) {
                !strcmp(line, "a=recvonly") || !strcmp(line, "a=inactive")) {
       if (scope[section].direction)
         return -1;
-      scope[section].direction = !strcmp(line, "a=sendrecv") ? 1 : 2;
+      scope[section].direction = !strcmp(line, "a=sendrecv")   ? 1
+                                 : !strcmp(line, "a=recvonly") ? 3
+                                                               : 2;
+    } else if (section == 3 && !strncmp(line, "a=fmtp:", 7)) {
+      if (fmtp++ || strncmp(line + 7, "96 ", 3) || h264_fmtp(line + 10))
+        return -1;
+    } else if (section == 3 && !strncmp(line, "a=rtpmap:", 9)) {
+      if (h264++ || strcasecmp(line + 9, "96 H264/90000"))
+        return -1;
+    } else if (section == 3 && !strcmp(line, "a=rtcp-mux")) {
+      if (video_mux++)
+        return -1;
     } else if (!strncmp(line, "a=rtpmap:", 9)) {
       char *v[2];
       if (section != 1 || s.opus || words(line + 9, v, 2) ||
@@ -349,15 +382,19 @@ int peer_sdp_parse(const char *data, size_t size, PeerSdp *out) {
   int direction = scope[1].direction ? scope[1].direction : scope[0].direction;
   if (!bundle_seen || header != 4 || !ufrag[0] || !password[0] || !fp[0] ||
       !setup || !s.candidate_count || (!s.audio && !s.data) ||
-      (s.audio && direction == 2) || (s.data && scope[2].direction == 2) ||
+      (s.audio && direction > 1) || (s.data && scope[2].direction > 1) ||
+      (s.video &&
+       (!h264 || !fmtp || !video_mux || !s.video_mid[0] ||
+        scope[3].direction != 3 || !strcmp(s.video_mid, s.audio_mid) ||
+        !strcmp(s.video_mid, s.data_mid))) ||
       (s.audio && (!s.rtcp_mux || !s.opus || !s.audio_mid[0])) ||
       (s.data && (!s.sctp_port || !s.data_mid[0])) ||
       (s.audio && s.data && !strcmp(s.audio_mid, s.data_mid)))
     return -1;
   /* Some peers repeat BUNDLE attributes on non-tag media. Accept identical
    * explicit repeats, but never borrow a missing tag attribute from them. */
-  if (s.audio && s.data) {
-    const SdpScope *other = &scope[2];
+  for (int i = 2; s.audio && i <= 3; ++i) {
+    const SdpScope *other = &scope[i];
     if ((other->ufrag[0] && strcmp(other->ufrag, ufrag)) ||
         (other->password[0] && strcmp(other->password, password)) ||
         (other->fingerprint_seen && strcmp(other->fingerprint, fp)) ||
@@ -370,19 +407,22 @@ int peer_sdp_parse(const char *data, size_t size, PeerSdp *out) {
   strcpy(s.fingerprint, fp);
   strcpy(s.tls_id, tag->tls_id);
   s.setup = setup;
-  int seen_audio = 0, seen_data = 0;
+  int seen_audio = 0, seen_data = 0, seen_video = 0;
   char *save;
   for (char *mid = strtok_r(bundle, " ", &save); mid;
        mid = strtok_r(NULL, " ", &save)) {
     if (s.audio && !strcmp(mid, s.audio_mid) && !seen_audio && !seen_data)
       seen_audio = 1;
+    else if (s.video && !strcmp(mid, s.video_mid) && seen_audio &&
+             !seen_video && !seen_data)
+      seen_video = 1;
     else if (s.data && !strcmp(mid, s.data_mid) && !seen_data &&
-             (!s.audio || seen_audio))
+             seen_video == s.video && (!s.audio || seen_audio))
       seen_data = 1;
     else
       return -1;
   }
-  if (seen_audio != s.audio || seen_data != s.data)
+  if (seen_audio != s.audio || seen_data != s.data || seen_video != s.video)
     return -1;
   *out = s;
   return 0;
@@ -406,7 +446,16 @@ static int append(char *out, size_t capacity, size_t *used, const char *format,
 int peer_sdp_offer(char *out, size_t capacity, const char *ufrag,
                    const char *password, const char *fingerprint_value,
                    uint32_t ssrc, int audio, int data, const char *candidates) {
+  return peer_sdp_offer_video(out, capacity, ufrag, password, fingerprint_value,
+                              ssrc, audio, data, candidates, 0);
+}
+int peer_sdp_offer_video(char *out, size_t capacity, const char *ufrag,
+                         const char *password, const char *fingerprint_value,
+                         uint32_t ssrc, int audio, int data,
+                         const char *candidates, uint32_t video_ssrc) {
   size_t used = 0;
+  if (video_ssrc && (!audio || video_ssrc == ssrc))
+    return -1;
   if (!out || !capacity || !ufrag || !password || !fingerprint_value ||
       !candidates)
     return -1;
@@ -416,23 +465,27 @@ int peer_sdp_offer(char *out, size_t capacity, const char *ufrag,
     return -1;
   if (append(out, capacity, &used,
              "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 "
-             "0\r\na=group:BUNDLE%s%s\r\na=msid-semantic: WMS peer\r\n",
-             audio ? " audio" : "", data ? " data" : ""))
+             "0\r\na=group:BUNDLE%s%s%s\r\na=msid-semantic: WMS peer\r\n",
+             audio ? " audio" : "", video_ssrc ? " video" : "",
+             data ? " data" : ""))
     return -1;
-  for (int section = 0; section < 2; ++section) {
+  for (int section = 0; section < 3; ++section) {
     if (section == 0 && !audio)
       continue;
-    if (section == 1 && !data)
+    if ((section == 1 && !video_ssrc) || (section == 2 && !data))
       continue;
     if (append(out, capacity, &used,
                "%s\r\nc=IN IP4 "
                "0.0.0.0\r\na=mid:%s\r\na=ice-ufrag:%s\r\na=ice-pwd:%s\r\na="
                "fingerprint:sha-256 %s\r\na=setup:actpass\r\n",
-               section == 0
-                   ? "m=audio 9 UDP/TLS/RTP/SAVPF 111"
+               section == 0 ? "m=audio 9 UDP/TLS/RTP/SAVPF 111"
+               : section == 1
+                   ? "m=video 9 UDP/TLS/RTP/SAVPF 96"
                    : "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
-               section == 0 ? "audio" : "data", ufrag, password,
-               fingerprint_value))
+               section == 0   ? "audio"
+               : section == 1 ? "video"
+                              : "data",
+               ufrag, password, fingerprint_value))
       return -1;
     /* BUNDLE's IDENTICAL attributes need only appear on its first m-line. */
     if ((section == 0 || !audio) &&
@@ -444,6 +497,16 @@ int peer_sdp_offer(char *out, size_t capacity, const char *ufrag,
                  "opus/48000/2\r\na=sendrecv\r\na=rtcp-mux\r\na=ssrc:%" PRIu32
                  " cname:peer\r\n",
                  ssrc))
+        return -1;
+    } else if (section == 1) {
+      if (append(out, capacity, &used,
+                 "a=rtpmap:96 H264/90000\r\n"
+                 "a=fmtp:96 "
+                 "level-asymmetry-allowed=1;packetization-mode=1;profile-level-"
+                 "id=42e01f\r\n"
+                 "a=sendonly\r\na=rtcp-mux\r\na=ssrc:%" PRIu32
+                 " cname:peer\r\n",
+                 video_ssrc))
         return -1;
     } else if (append(out, capacity, &used,
                       "a=sctp-port:5000\r\na=max-message-size:65536\r\n"))
