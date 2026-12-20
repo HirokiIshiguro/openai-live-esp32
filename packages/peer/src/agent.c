@@ -4,6 +4,7 @@
 #include "ports.h"
 #include "wire.h"
 #include <errno.h>
+#include <stdarg.h>
 #include <sys/select.h>
 
 #if defined(LIVE_PEER_TRACE_ICE) && LIVE_PEER_TRACE_ICE
@@ -182,9 +183,18 @@ int agent_has_consent(Agent *a) {
   /* Latch expiry: a late response cannot resurrect an expired transport. */
   if ((uint32_t)(ports_get_epoch_time() - a->last_consent) >= 30000) {
     a->consent_revoked = 1;
+    a->diag.failure = "consent_expired";
     return 0;
   }
   return 1;
+}
+static void count_request(Agent *a, int sent) {
+  if (sent < 0) {
+    ++a->diag.send_failures;
+    return;
+  }
+  ++a->diag.requests_sent;
+  ++a->nominated_pair->requests;
 }
 int agent_send_binding_request(Agent *a) {
   if (!a->nominated_pair || a->consent_revoked ||
@@ -194,6 +204,7 @@ int agent_send_binding_request(Agent *a) {
     a->binding_request_sent_time = ports_get_epoch_time();
     int sent = send_to(a, &a->nominated_pair->remote->addr, a->binding_packet,
                        (int)a->binding_packet_size);
+    count_request(a, sent);
     return sent < 0 && udp_socket_send_would_block(&a->udp_sockets[0]) ? 0
                                                                        : sent;
   }
@@ -229,6 +240,7 @@ int agent_send_binding_request(Agent *a) {
   a->binding_request_pending = 1;
   int sent =
       send_to(a, &a->nominated_pair->remote->addr, msg.buf, (int)msg.size);
+  count_request(a, sent);
   ICE_TRACE("ice tx connected=%d sent=%d errno=%d age_ms=%lu interval_ms=%lu",
             a->selected_pair != NULL, sent, a->udp_sockets[0].last_send_errno,
             (unsigned long)(ports_get_epoch_time() - a->last_consent),
@@ -252,8 +264,12 @@ int agent_recv(Agent *a, uint8_t *buf, int capacity) {
   }
   Address source;
   int n = receive(a, &source, buf, capacity, 0);
+  if (n < 0)
+    a->diag.failure = "recv";
   if (n <= 0)
     return n;
+  ++a->diag.datagrams;
+  a->diag.last_datagram = ports_get_epoch_time();
   /* RFC 7983: STUN is 0..3; DTLS (20..63) also has its top two bits clear. */
   if (buf[0] <= 3) {
     StunMessage msg;
@@ -277,6 +293,7 @@ int agent_recv(Agent *a, uint8_t *buf, int capacity) {
                           a->binding_request_sent_time));
     }
     if (msg.stunclass == STUN_CLASS_REQUEST) {
+      ++a->diag.requests_received;
       char expected[514];
       snprintf(expected, sizeof(expected), "%s:%s", a->local_ufrag,
                a->remote_ufrag);
@@ -289,8 +306,10 @@ int agent_recv(Agent *a, uint8_t *buf, int capacity) {
           !msg.priority ||
           (a->mode == AGENT_MODE_CONTROLLING ? !msg.controlled
                                              : !msg.controlling) ||
-          stun_msg_is_valid(buf, (size_t)n, a->local_upwd))
+          stun_msg_is_valid(buf, (size_t)n, a->local_upwd)) {
+        ++a->diag.requests_refused;
         return 0;
+      }
       StunMessage reply;
       stun_msg_create(&reply, 0x0101);
       if (reply.error)
@@ -302,8 +321,9 @@ int agent_recv(Agent *a, uint8_t *buf, int capacity) {
       stun_msg_write_attr(&reply, STUN_ATTR_TYPE_XOR_MAPPED_ADDRESS,
                           (uint16_t)count, (char *)mapped);
       if (!stun_msg_finish(&reply, STUN_CREDENTIAL_SHORT_TERM, a->local_upwd,
-                           strlen(a->local_upwd)))
-        send_to(a, &source, reply.buf, (int)reply.size);
+                           strlen(a->local_upwd)) &&
+          send_to(a, &source, reply.buf, (int)reply.size) >= 0)
+        ++a->diag.requests_answered;
     } else if ((msg.stunclass == STUN_CLASS_RESPONSE ||
                 msg.stunclass == STUN_CLASS_ERROR) &&
                a->nominated_pair && a->binding_request_pending &&
@@ -313,13 +333,19 @@ int agent_recv(Agent *a, uint8_t *buf, int capacity) {
                wire_equal(buf + 8, a->binding_request_transaction_id, 12) &&
                !stun_msg_is_valid(buf, (size_t)n, a->remote_upwd)) {
       if (msg.stunclass == STUN_CLASS_ERROR) {
+        ++a->diag.error_responses;
+        a->diag.last_error_code = msg.error_code;
         if (msg.error_code == 403) {
           a->consent_revoked = 1;
           a->binding_request_pending = 0;
+          a->diag.failure = "forbidden";
           return -1;
         }
         return 0;
       }
+      ++a->diag.responses;
+      ++a->nominated_pair->responses;
+      a->diag.last_response = ports_get_epoch_time();
       if (!msg.xor_mapped || msg.mapped_addr.family != AF_INET ||
           !msg.mapped_addr.port)
         return 0;
@@ -341,7 +367,11 @@ int agent_recv(Agent *a, uint8_t *buf, int capacity) {
       a->nominated_pair->state = ICE_CANDIDATE_STATE_SUCCEEDED;
       a->binding_request_pending = 0;
       a->last_consent = ports_get_epoch_time();
-    }
+    } else if (msg.stunclass == STUN_CLASS_RESPONSE ||
+               msg.stunclass == STUN_CLASS_ERROR)
+      /* Not from the pair being checked, not of its transaction, not
+         authenticated, or after consent ended. */
+      ++a->diag.responses_ignored;
     return 0;
   }
   if (!a->selected_pair) {
@@ -413,16 +443,134 @@ int agent_select_candidate_pair(Agent *a) {
   return -1;
 }
 int agent_connectivity_check(Agent *a) {
-  if (agent_select_candidate_pair(a))
+  if (agent_select_candidate_pair(a)) {
+    a->diag.failure = a->candidate_pairs_num ? "all_pairs_failed" : "no_pairs";
     return -1;
+  }
   if (!a->binding_request_pending ||
       (uint32_t)(ports_get_epoch_time() - a->binding_request_sent_time) >= 250)
-    if (agent_send_binding_request(a) < 0)
+    if (agent_send_binding_request(a) < 0) {
+      a->diag.failure = "request";
       return -1;
+    }
   uint8_t buf[STUN_ATTR_BUF_SIZE];
   if (agent_recv(a, buf, sizeof(buf)) < 0)
     return -1;
   if (a->nominated_pair->state == ICE_CANDIDATE_STATE_SUCCEEDED)
     a->selected_pair = a->nominated_pair;
   return 0;
+}
+
+static const char *type_name(IceCandidateType type) {
+  static const char *names[] = {"host", "srflx", "prflx", "relay"};
+  return type >= ICE_CANDIDATE_TYPE_HOST && type <= ICE_CANDIDATE_TYPE_RELAY
+             ? names[type]
+             : "unknown";
+}
+static const char *state_name(IceCandidateState state) {
+  static const char *names[] = {"frozen", "waiting", "in_progress", "succeeded",
+                                "failed"};
+  return state >= ICE_CANDIDATE_STATE_FROZEN &&
+                 state <= ICE_CANDIDATE_STATE_FAILED
+             ? names[state]
+             : "unknown";
+}
+/* "address:port", or "-" when there is none. */
+static void endpoint(const Address *addr, char out[ADDRSTRLEN + 8]) {
+  char ip[ADDRSTRLEN];
+  if (!addr->family || !addr_to_string(addr, ip, sizeof(ip)))
+    strcpy(out, "-");
+  else
+    snprintf(out, ADDRSTRLEN + 8, "%s:%u", ip, (unsigned)addr->port);
+}
+/* The milliseconds from `then` to `now`, or "-" when count is zero. */
+static void age(uint32_t count, uint32_t now, uint32_t then, char out[12]) {
+  if (count)
+    snprintf(out, 12, "%lu", (unsigned long)(uint32_t)(now - then));
+  else
+    strcpy(out, "-");
+}
+/* One line for emit, cut at AGENT_DESCRIBE_LINE - 1 characters. */
+static void emit_line(void (*emit)(const char *, void *), void *ctx,
+                      const char *format, ...) {
+  char line[AGENT_DESCRIBE_LINE];
+  va_list arguments;
+  va_start(arguments, format);
+  if (vsnprintf(line, sizeof(line), format, arguments) < 0)
+    line[0] = 0;
+  va_end(arguments);
+  emit(line, ctx);
+}
+static void describe_candidate(const char *side, int index,
+                               const IceCandidate *c,
+                               void (*emit)(const char *, void *), void *ctx) {
+  char address[ADDRSTRLEN + 8], related[ADDRSTRLEN + 8];
+  endpoint(&c->addr, address);
+  endpoint(&c->raddr, related);
+  emit_line(emit, ctx, "ice %s %d %s %s %s priority=%lu raddr=%s", side, index,
+            type_name(c->type), c->transport[0] ? c->transport : "-", address,
+            (unsigned long)c->priority, related);
+}
+void agent_describe(const Agent *a, uint32_t now,
+                    void (*emit)(const char *line, void *ctx), void *ctx) {
+  if (!a || !emit)
+    return;
+  int checked = 0, selected = -1, nominated = -1;
+  for (int i = 0; i < a->candidate_pairs_num; ++i) {
+    const IceCandidatePair *p = &a->candidate_pairs[i];
+    checked += p->state != ICE_CANDIDATE_STATE_FROZEN;
+    if (p == a->selected_pair)
+      selected = i;
+    if (p == a->nominated_pair)
+      nominated = i;
+  }
+  emit_line(emit, ctx,
+            "ice agent mode=%s local=%d remote=%d pairs=%d checked=%d "
+            "nominated=%d selected=%d failure=%s",
+            a->mode == AGENT_MODE_CONTROLLING ? "controlling" : "controlled",
+            a->local_candidates_count, a->remote_candidates_count,
+            a->candidate_pairs_num, checked, nominated, selected,
+            a->diag.failure ? a->diag.failure : "-");
+  emit_line(emit, ctx,
+            "ice answer usable=%d skipped tcp=%u ipv6=%u name=%u other=%u",
+            a->remote_candidates_count, (unsigned)a->diag.skipped_tcp,
+            (unsigned)a->diag.skipped_ipv6, (unsigned)a->diag.skipped_name,
+            (unsigned)a->diag.skipped_other);
+  for (int i = 0; i < a->local_candidates_count; ++i)
+    describe_candidate("local", i, &a->local_candidates[i], emit, ctx);
+  for (int i = 0; i < a->remote_candidates_count; ++i)
+    describe_candidate("remote", i, &a->remote_candidates[i], emit, ctx);
+  /* Only the pairs that were checked: the others are the products of the
+     candidates above. */
+  for (int i = 0; i < a->candidate_pairs_num; ++i) {
+    const IceCandidatePair *p = &a->candidate_pairs[i];
+    if (p->state == ICE_CANDIDATE_STATE_FROZEN)
+      continue;
+    char local[ADDRSTRLEN + 8], remote[ADDRSTRLEN + 8];
+    endpoint(&p->local->addr, local);
+    endpoint(&p->remote->addr, remote);
+    emit_line(emit, ctx, "ice pair %d %s %s > %s %s requests=%u responses=%u",
+              i, type_name(p->local->type), local, remote, state_name(p->state),
+              (unsigned)p->requests, (unsigned)p->responses);
+  }
+  char response_age[12], datagram_age[12], check_age[12];
+  age(a->diag.responses, now, a->diag.last_response, response_age);
+  age(a->diag.datagrams, now, a->diag.last_datagram, datagram_age);
+  age(a->nominated_pair != NULL, now, a->check_started, check_age);
+  emit_line(emit, ctx, "ice stun out sent=%lu send_failed=%lu pair_check_ms=%s",
+            (unsigned long)a->diag.requests_sent,
+            (unsigned long)a->diag.send_failures, check_age);
+  emit_line(emit, ctx,
+            "ice stun responses=%lu errors=%lu last_error=%u ignored=%lu "
+            "last_response_ms=%s",
+            (unsigned long)a->diag.responses,
+            (unsigned long)a->diag.error_responses, a->diag.last_error_code,
+            (unsigned long)a->diag.responses_ignored, response_age);
+  emit_line(emit, ctx,
+            "ice stun in datagrams=%lu last_datagram_ms=%s requests=%lu "
+            "answered=%lu refused=%lu",
+            (unsigned long)a->diag.datagrams, datagram_age,
+            (unsigned long)a->diag.requests_received,
+            (unsigned long)a->diag.requests_answered,
+            (unsigned long)a->diag.requests_refused);
 }

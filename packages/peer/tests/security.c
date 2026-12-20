@@ -608,6 +608,22 @@ static void test_stun_urls(void) {
   CHECK(pc != NULL);
   peer_connection_destroy(pc);
 }
+static char described[16][AGENT_DESCRIBE_LINE];
+static unsigned described_count;
+static void describe_line(const char *line, void *ctx) {
+  CHECK(ctx == &described_count);
+  /* Never cut: every line ends before the buffer does. */
+  CHECK(strlen(line) + 1 < AGENT_DESCRIBE_LINE);
+  if (described_count < 16)
+    strcpy(described[described_count], line);
+  ++described_count;
+}
+static int described_has(const char *text) {
+  for (unsigned i = 0; i < described_count && i < 16; ++i)
+    if (strstr(described[i], text))
+      return 1;
+  return 0;
+}
 static void test_ice_authentication(int nat) {
   Agent a;
   CHECK(!agent_create(&a));
@@ -752,9 +768,84 @@ static void test_ice_authentication(int nat) {
   CHECK(agent_recv(&a, replybuf, sizeof(replybuf)) == -1);
   CHECK(!agent_has_consent(&a));
   CHECK(agent_send(&a, (const uint8_t *)"x", 1) == -1);
+  /* The counts for the log of a failure: the first request, its
+     retransmission and one consent request; the three responses from the
+     remote with the right key and transaction (two without a usable
+     mapping), the 403, and six others ignored. */
+  CHECK(a.diag.requests_sent == 3 && a.diag.send_failures == 0);
+  CHECK(a.nominated_pair->requests == 3 && a.nominated_pair->responses == 3);
+  CHECK(a.diag.responses == 3 && a.diag.responses_ignored == 6);
+  CHECK(a.diag.error_responses == 1 && a.diag.last_error_code == 403);
+  CHECK(a.diag.datagrams == 10 && a.diag.requests_received == 0);
+  CHECK(!strcmp(a.diag.failure, "forbidden"));
+  described_count = 0;
+  agent_describe(&a, a.diag.last_response + 7, describe_line, &described_count);
+  /* agent, answer, local, remote, the checked pair and three of STUN. */
+  CHECK(described_count == 8);
+  CHECK(described_has("ice agent mode=controlling local=1 remote=1 pairs=1 "
+                      "checked=1 nominated=0 selected=0 failure=forbidden"));
+  CHECK(described_has("ice answer usable=1 skipped tcp=0 ipv6=0 name=0 "
+                      "other=0"));
+  CHECK(described_has("ice local 0 host UDP 127.0.0.1:"));
+  CHECK(described_has(nat ? "ice pair 0 prflx 192.0.2.10:54321 > 127.0.0.1:"
+                          : "ice pair 0 host 127.0.0.1:"));
+  CHECK(described_has(" succeeded requests=3 responses=3"));
+  CHECK(described_has("ice stun out sent=3 send_failed=0 pair_check_ms="));
+  CHECK(described_has("ice stun responses=3 errors=1 last_error=403 "
+                      "ignored=6 last_response_ms=7"));
+  CHECK(described_has("ice stun in datagrams=10 last_datagram_ms="));
+  CHECK(described_has(" requests=0 answered=0 refused=0"));
   agent_destroy(&a);
   udp_socket_close(&remote);
   udp_socket_close(&stranger);
+}
+/* An agent that sent checks and heard nothing: what job 119802 could not
+   tell. */
+static void test_ice_silent_failure(void) {
+  Agent a = {0};
+  a.mode = AGENT_MODE_CONTROLLING;
+  a.local_candidates_count = 1;
+  CHECK(addr_from_string("192.0.2.20", &a.local_candidates[0].addr));
+  addr_set_port(&a.local_candidates[0].addr, 50000);
+  strcpy(a.local_candidates[0].transport, "UDP");
+  a.remote_candidates_count = 2;
+  for (int i = 0; i < 2; ++i) {
+    CHECK(addr_from_string(i ? "198.51.100.2" : "198.51.100.1",
+                           &a.remote_candidates[i].addr));
+    addr_set_port(&a.remote_candidates[i].addr, 3478);
+    a.remote_candidates[i].priority = 100 - (uint32_t)i;
+    strcpy(a.remote_candidates[i].transport, "UDP");
+  }
+  a.diag.skipped_tcp = 1;
+  agent_update_candidate_pairs(&a);
+  CHECK(!agent_select_candidate_pair(&a));
+  a.nominated_pair->requests = 6;
+  a.check_started = ports_get_epoch_time() - 1501;
+  CHECK(!agent_select_candidate_pair(&a));
+  a.nominated_pair->requests = 6;
+  a.check_started = ports_get_epoch_time() - 1501;
+  CHECK(agent_connectivity_check(&a) == -1);
+  CHECK(!strcmp(a.diag.failure, "all_pairs_failed"));
+  described_count = 0;
+  agent_describe(&a, a.check_started + 1600, describe_line, &described_count);
+  /* agent, answer, local, two remote, two pairs and three of STUN. */
+  CHECK(described_count == 10);
+  CHECK(described_has("ice stun out sent=0 send_failed=0 pair_check_ms=1600"));
+  CHECK(described_has("pairs=2 checked=2 nominated=1 selected=-1 "
+                      "failure=all_pairs_failed"));
+  CHECK(described_has("ice answer usable=2 skipped tcp=1 ipv6=0"));
+  CHECK(described_has("ice remote 1 host UDP 198.51.100.2:3478 priority=99 "
+                      "raddr=-"));
+  CHECK(described_has("ice pair 0 host 192.0.2.20:50000 > 198.51.100.1:3478 "
+                      "failed requests=6 responses=0"));
+  CHECK(described_has("ice pair 1 host 192.0.2.20:50000 > 198.51.100.2:3478 "
+                      "failed requests=6 responses=0"));
+  CHECK(described_has("ice stun responses=0 errors=0 last_error=0 ignored=0 "
+                      "last_response_ms=-"));
+  CHECK(described_has("ice stun in datagrams=0 last_datagram_ms=- "));
+  Agent empty = {0};
+  CHECK(agent_connectivity_check(&empty) == -1);
+  CHECK(!strcmp(empty.diag.failure, "no_pairs"));
 }
 static void test_ice_priority(void) {
   Agent a = {0};
@@ -949,6 +1040,7 @@ int main(void) {
   test_ice_authentication(0);
   test_ice_authentication(1);
   test_ice_priority();
+  test_ice_silent_failure();
   test_stun_discovery(0);
   test_stun_discovery(1);
   test_stun_urls();

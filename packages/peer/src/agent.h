@@ -72,6 +72,21 @@ struct Agent {
   int candidate_pairs_num;
   int use_candidate;
   uint32_t transaction_id[3];
+
+  /* What the checks did, for the log of a failure (agent_describe). Times
+     are ports_get_epoch_time(); a time is valid only when its count is not
+     zero. */
+  struct {
+    uint32_t requests_sent, send_failures;
+    uint32_t responses, error_responses, responses_ignored, last_response;
+    uint32_t requests_received, requests_answered, requests_refused;
+    uint32_t datagrams, last_datagram;
+    unsigned last_error_code;
+    /* Valid candidates of the answer this agent cannot use. */
+    uint8_t skipped_tcp, skipped_ipv6, skipped_name, skipped_other;
+    /* Why agent_connectivity_check() or agent_recv() returned -1. */
+    const char *failure;
+  } diag;
 };
 
 void agent_gather_candidate(Agent *agent, const char *urls,
@@ -102,5 +117,13 @@ int agent_create(Agent *agent);
 void agent_destroy(Agent *agent);
 
 void agent_update_candidate_pairs(Agent *agent);
+
+/* Calls emit once for each line that tells the candidates, the pairs and
+ * the STUN counts of the agent, for the log of a failure. Each line is
+ * shorter than AGENT_DESCRIBE_LINE, so that a log that cuts long lines keeps
+ * it whole. Addresses are printed; credentials are not. */
+#define AGENT_DESCRIBE_LINE 120
+void agent_describe(const Agent *agent, uint32_t now,
+                    void (*emit)(const char *line, void *ctx), void *ctx);
 
 #endif // AGENT_H_

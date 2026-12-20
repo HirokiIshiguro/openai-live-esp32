@@ -10,6 +10,8 @@ typedef struct PeerSdp {
   char ufrag[257], password[257], fingerprint[96];
   IceCandidate candidates[PEER_SDP_CANDIDATES];
   size_t candidate_count;
+  /* Valid candidates of the BUNDLE tag that cannot be used, by why. */
+  uint8_t skipped_tcp, skipped_ipv6, skipped_name, skipped_other;
   int audio, data, setup, rtcp_mux, opus, video;
   uint32_t ssrc;
   uint16_t sctp_port;
