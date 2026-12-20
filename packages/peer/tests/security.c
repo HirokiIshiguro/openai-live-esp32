@@ -837,8 +837,41 @@ static void test_lifecycle(void) {
     peer_connection_destroy(pc);
   }
   CHECK(descriptor_count() == baseline);
-  config.video_codec = CODEC_H264;
+  config.video_codec = CODEC_VP8;
   CHECK(peer_connection_create(&config) == NULL);
+  config.video_codec = CODEC_H264;
+  config.datachannel = DATA_CHANNEL_STRING;
+  PeerConnection *video = peer_connection_create(&config);
+  CHECK(video);
+  const char *offer = peer_connection_create_offer(video);
+  CHECK(offer && strstr(offer, "BUNDLE audio video data"));
+  char answer[PEER_SDP_LIMIT];
+  strcpy(answer, offer);
+  char *direction = strstr(answer, "a=sendonly");
+  CHECK(direction);
+  memcpy(direction, "a=recvonly", 10);
+  char *source = strstr(direction, "a=ssrc:");
+  CHECK(source);
+  char *end = strstr(source, "\r\n");
+  CHECK(end);
+  memmove(source, end + 2, strlen(end + 2) + 1);
+  PeerSdp parsed;
+  CHECK(!peer_sdp_parse(answer, strlen(answer), &parsed) && parsed.video);
+  mutate_sdp(answer, "BUNDLE audio video data", "BUNDLE audio data video");
+  mutate_sdp(answer, "a=recvonly", "a=sendrecv");
+  mutate_sdp(answer, "a=mid:video", "a=mid:audio");
+  mutate_sdp(answer, "a=mid:video", "a=mid:video\r\na=fmtp");
+  mutate_sdp(answer, "packetization-mode=1", "packetization-mode=0");
+  mutate_sdp(answer, "H264/90000", "VP8/90000");
+  mutate_sdp(answer, "a=mid:video",
+             "a=mid:video\r\na=ice-pwd:1234567890123456789012");
+  CHECK(peer_connection_send_video(video, (const uint8_t *)"x", 1));
+  size_t lent = 0;
+  uint8_t *in_place = peer_connection_video_buffer(video, &lent);
+  CHECK(in_place && lent == PEER_MAX_VIDEO_BYTES);
+  CHECK(peer_connection_video_buffer(video, NULL) == in_place);
+  CHECK(peer_connection_send_video(video, in_place, 16)); /* not connected */
+  peer_connection_destroy(video);
   config.video_codec = CODEC_NONE;
   config.ice_servers[0].urls = "turn:example.com:3478";
   CHECK(peer_connection_create(&config) == NULL);
@@ -847,8 +880,64 @@ static void test_lifecycle(void) {
   CHECK(!utils_random_string(b, 32));
   CHECK(strcmp(a, b));
 }
+static void test_h264(void) {
+  uint8_t data[3050] = {0, 0, 0, 1, 0x67, 42, 0, 0, 1, 0x68, 12, 0, 0, 1, 0x65};
+  memset(data + 15, 0xab, sizeof(data) - 15);
+  H264Frame f;
+  RtpEncoder e = {.ssrc = 42, .timestamp = 1337, .seq_number = 65534};
+  CHECK(rtp_h264_begin(&f, data, PEER_MAX_VIDEO_BYTES + 1));
+  CHECK(rtp_h264_begin(&f, data + 4, 16));
+  CHECK(rtp_h264_begin(&f, data, 14));
+  CHECK(rtp_h264_begin(&f, data, 11));
+  CHECK(!rtp_h264_begin(&f, data, sizeof(data)));
+  size_t copied = 0;
+  for (int i = 0; i < 4; ++i) {
+    int n = rtp_h264_next(&f, &e);
+    CHECK(n > 12 && n <= 1180);
+    CHECK(wire_u16(e.buf + 2) == (uint16_t)(65534 + i));
+    CHECK(wire_u32(e.buf + 4) == 1337 && wire_u32(e.buf + 8) == 42);
+    CHECK(e.buf[1] == (96 | (i == 3 ? 128 : 0)));
+    if (!i) {
+      const uint8_t pair[] = {0x78, 0, 2, 0x67, 42, 0, 2, 0x68, 12};
+      CHECK(n == 12 + sizeof(pair) && !memcmp(e.buf + 12, pair, sizeof(pair)));
+    } else {
+      CHECK(e.buf[12] == 0x7c && e.buf[13] == (5 | (i == 1   ? 128
+                                                    : i == 3 ? 64
+                                                             : 0)));
+      CHECK(!memcmp(data + 15 + copied, e.buf + 14, n - 14));
+      copied += n - 14;
+    }
+  }
+  CHECK(copied == sizeof(data) - 15 && !rtp_h264_next(&f, &e));
+  // Mixed NRI, a missing PPS, and exact vs oversized aggregation boundaries.
+  data[4] = 0x27;
+  CHECK(!rtp_h264_begin(&f, data, sizeof(data)) && rtp_h264_next(&f, &e) == 21);
+  CHECK(e.buf[12] == 0x78);
+  data[9] = 0x06;
+  CHECK(!rtp_h264_begin(&f, data, sizeof(data)) && rtp_h264_next(&f, &e) == 14);
+  CHECK(e.buf[12] == 0x27);
+  for (unsigned extra = 0; extra <= 1; ++extra) {
+    uint8_t pair[1200] = {0, 0, 1, 0x67, 0xab, 0, 0, 1, 0x68};
+    size_t len = 1161 + extra;
+    memset(pair + 9, 0x31, len - 1);
+    memcpy(pair + 8 + len, data + 11, 5);
+    CHECK(!rtp_h264_begin(&f, pair, 13 + len));
+    CHECK(rtp_h264_next(&f, &e) == (extra ? 14 : 1180));
+    if (extra) {
+      CHECK(e.buf[12] == 0x67 && rtp_h264_next(&f, &e) == 1174);
+      CHECK(e.buf[12] == 0x68);
+    } else {
+      CHECK(e.buf[12] == 0x78 && wire_u16(e.buf + 17) == 1161);
+    }
+    CHECK(rtp_h264_next(&f, &e) == 14 && e.buf[1] == 224);
+    CHECK(!rtp_h264_next(&f, &e));
+  }
+  CHECK(!rtp_h264_begin(&f, data + 11, 5));
+  CHECK(rtp_h264_next(&f, &e) == 14 && e.buf[12] == 0x65 && e.buf[1] == 224);
+}
 int main(void) {
   CHECK(!peer_init());
+  test_h264();
   test_stun();
   test_rtp_rtcp();
   test_sdp();

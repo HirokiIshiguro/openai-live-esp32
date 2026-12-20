@@ -1,4 +1,4 @@
-/* Audio-only RTP framing. Video depacketizers are deliberately not included. */
+/* Opus RTP and send-only H.264 packetization (RFC 6184, mode 1). */
 #include "rtp.h"
 #include "utils.h"
 #include "wire.h"
@@ -55,12 +55,12 @@ static int encode(RtpEncoder *e, uint8_t *data, size_t size) {
 void rtp_encoder_init(RtpEncoder *e, MediaCodec codec, RtpOnPacket cb,
                       void *ctx) {
   memset(e, 0, sizeof(*e));
-  if (codec != CODEC_OPUS)
+  if (codec != CODEC_OPUS && codec != CODEC_H264)
     return;
   e->on_packet = cb;
   e->user_data = ctx;
-  e->type = PT_OPUS;
-  e->encode_func = encode;
+  e->type = codec == CODEC_OPUS ? PT_OPUS : PT_H264;
+  e->encode_func = codec == CODEC_OPUS ? encode : NULL;
   uint8_t random[10];
   if (utils_random_bytes(random, sizeof(random)))
     return;
@@ -74,6 +74,102 @@ void rtp_encoder_init(RtpEncoder *e, MediaCodec codec, RtpOnPacket cb,
   e->timestamp = wire_u32(random + 6);
   e->timestamp_increment = 960;
 }
+static size_t prefix(const uint8_t *p, size_t n) {
+  if (n < 3 || p[0] || p[1])
+    return 0;
+  if (p[2] == 1)
+    return 3;
+  return n >= 4 && !p[2] && p[3] == 1 ? 4 : 0;
+}
+static int next_nal(H264Frame *f) {
+  const size_t start = f->next;
+  size_t n = prefix(f->data + start, f->size - start);
+  if (!n)
+    return -1;
+  f->pos = start + n;
+  f->next = f->pos;
+  while (f->next < f->size && !prefix(f->data + f->next, f->size - f->next))
+    ++f->next;
+  f->end = f->next;
+  while (f->end > f->pos && !f->data[f->end - 1])
+    --f->end;
+  if (f->end - f->pos < 2)
+    return -1;
+  f->header = f->data[f->pos];
+  unsigned type = f->header & 31;
+  return (f->header & 128) || type == 0 || type > 9 ? -1 : 0;
+}
+int rtp_h264_begin(H264Frame *f, const uint8_t *p, size_t n) {
+  if (!f || !p || !n || n > PEER_MAX_VIDEO_BYTES)
+    return -1;
+  H264Frame scan = {.data = p, .size = n};
+  unsigned units = 0, slices = 0;
+  while (scan.next < n) {
+    if (++units > 64 || next_nal(&scan))
+      return -1;
+    unsigned type = scan.header & 31;
+    if (type == 1 || type == 5)
+      ++slices;
+  }
+  if (!slices)
+    return -1;
+  *f = (H264Frame){.data = p, .size = n};
+  return 0;
+}
+// Bundle adjacent parameter sets in one STAP-A (RFC 6184 section 5.7.1).
+// Keep the IDR separate. A missing or oversized pair uses ordinary framing.
+static size_t parameter_sets(H264Frame *f, uint8_t *dst, size_t capacity) {
+  if ((f->header & 31) != 7 || f->next == f->size)
+    return 0;
+  H264Frame pps = *f;
+  if (next_nal(&pps) || (pps.header & 31) != 8)
+    return 0;
+  size_t a = f->end - f->pos, b = pps.end - pps.pos;
+  if (5 + a + b > capacity)
+    return 0;
+  uint8_t nri = (f->header > pps.header ? f->header : pps.header) & 0x60;
+  dst[0] = nri | 24;
+  wire_put16(dst + 1, (uint16_t)a);
+  memcpy(dst + 3, f->data + f->pos, a);
+  wire_put16(dst + 3 + a, (uint16_t)b);
+  memcpy(dst + 5 + a, pps.data + pps.pos, b);
+  *f = pps;
+  f->pos = f->end;
+  return 5 + a + b;
+}
+/* Positive packet length, zero when complete. */
+int rtp_h264_next(H264Frame *f, RtpEncoder *e) {
+  if (f->pos == f->end && f->next == f->size)
+    return 0;
+  const int first = f->pos == f->end;
+  if (first && next_nal(f))
+    return -1;
+  uint8_t *p = e->buf;
+  size_t used = 12;
+  const size_t limit = 1180; /* leave room for SRTP below a 1200-byte packet */
+  size_t n = first ? parameter_sets(f, p + used, limit - used) : 0;
+  if (!n) {
+    if (!first || f->end - f->pos > limit - used) {
+      if (first)
+        ++f->pos;
+      p[used++] = (f->header & 0xe0) | 28;
+      p[used++] = (f->header & 31) | (first ? 128 : 0) |
+                  (f->end - f->pos <= limit - 14 ? 64 : 0);
+    }
+    n = f->end - f->pos;
+    if (n > limit - used)
+      n = limit - used;
+    memcpy(p + used, f->data + f->pos, n);
+    f->pos += n;
+  }
+  p[0] = 0x80;
+  p[1] = PT_H264 | (f->pos == f->end && f->next == f->size ? 128 : 0);
+  wire_put16(p + 2, e->seq_number++);
+  wire_put32(p + 4, e->timestamp);
+  wire_put32(p + 8, e->ssrc);
+  return (int)(used + n);
+}
+
 int rtp_encoder_encode(RtpEncoder *e, const uint8_t *data, size_t size) {
   if (!valid_frame(e, data, size) || !e->encode_func || e->timestamp_mode == 2)
     return -1;
