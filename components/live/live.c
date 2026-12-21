@@ -16,7 +16,10 @@ enum inference_state {
 };
 
 struct live_session {
+  /* The session configuration, kept only until the offer is made: with the
+   * function definitions its tree is large (openai-live #202). */
   cJSON *config;
+  bool responses; // Responses delegation, for live_session_response_item.
   live_send_fn send;
   live_event_fn on_event;
   void *context;
@@ -395,6 +398,7 @@ live_result_t live_session_create(const live_config_t *config,
       }
     }
   }
+  s->responses = config->responses_model != NULL;
   *out = s;
   return LIVE_OK;
 oom:
@@ -429,15 +433,9 @@ live_result_t live_session_offer(live_session_t *s, const char *sdp, char *out,
     return LIVE_BUSY;
   if (s->state != LIVE_NEW)
     return LIVE_INVALID_STATE;
+  // The configuration is lent to the request, not copied, and taken back.
   cJSON *root = cJSON_CreateObject();
-  cJSON *config = cJSON_Duplicate(s->config, true);
-  if (!root || !config) {
-    cJSON_Delete(root);
-    cJSON_Delete(config);
-    return LIVE_OUT_OF_MEMORY;
-  }
-  if (!cJSON_AddItemToObject(root, "session", config)) {
-    cJSON_Delete(config);
+  if (!root || !cJSON_AddItemToObject(root, "session", s->config)) {
     cJSON_Delete(root);
     return LIVE_OUT_OF_MEMORY;
   }
@@ -446,9 +444,14 @@ live_result_t live_session_offer(live_session_t *s, const char *sdp, char *out,
   if (transport && cJSON_AddStringToObject(transport, "type", "webrtc") &&
       cJSON_AddStringToObject(transport, "sdp", sdp))
     result = copy_json(root, out, capacity);
+  cJSON_DetachItemFromObjectCaseSensitive(root, "session");
   cJSON_Delete(root);
-  if (result == LIVE_OK)
+  if (result == LIVE_OK) {
+    // A session makes one offer; nothing reads the configuration after it.
+    cJSON_Delete(s->config);
+    s->config = NULL;
     s->state = LIVE_SIGNALING;
+  }
   return result;
 }
 
@@ -618,9 +621,7 @@ live_result_t live_session_commentary(live_session_t *s, const char *text) {
 }
 
 static bool responses_enabled(const live_session_t *s) {
-  const char *type =
-      s ? string_field(field(s->config, "delegation"), "type") : NULL;
-  return type && !strcmp(type, "responses");
+  return s && s->responses;
 }
 
 live_result_t live_session_response_item(live_session_t *s, const char *json,

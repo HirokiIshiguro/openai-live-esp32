@@ -216,6 +216,26 @@ cleanup:
   return failed;
 }
 
+/* cJSON's allocations, to see how large a tree grows. */
+static size_t heap_now, heap_peak;
+static void *counting_malloc(size_t size) {
+  size_t *block = malloc(sizeof(size_t) + size);
+  if (!block)
+    return NULL;
+  *block = size;
+  heap_now += size;
+  if (heap_now > heap_peak)
+    heap_peak = heap_now;
+  return block + 1;
+}
+static void counting_free(void *pointer) {
+  if (!pointer)
+    return;
+  size_t *block = (size_t *)pointer - 1;
+  heap_now -= *block;
+  free(block);
+}
+
 /* Writes count function tools; the last description is padded so that the
  * array has total bytes (no padding when total is 0). Returns the length. */
 static size_t make_tools(char *out, size_t capacity, int count, size_t total,
@@ -254,6 +274,7 @@ static int test_function_tool_limits(void) {
   int failed = 0;
   fixture_t f = {0};
   cJSON *root = NULL;
+  cJSON_Hooks hooks = {counting_malloc, counting_free};
   live_config_t config = {.model = "fixture-model",
                           .responses_model = "fixture-responses",
                           .responses_web_search = true,
@@ -280,6 +301,18 @@ static int test_function_tool_limits(void) {
   root = NULL;
   live_session_destroy(f.session);
   f.session = NULL;
+  // The configuration's tree is freed by the offer, not kept for the
+  // session (openai-live #202).
+  cJSON_InitHooks(&hooks);
+  heap_now = heap_peak = 0;
+  CHECK(live_session_create(&config, &f.session) == LIVE_OK);
+  size_t configured = heap_now;
+  CHECK(live_session_offer(f.session, offer_sdp, buffer, sizeof(buffer)) ==
+        LIVE_OK);
+  CHECK(configured > LIVE_MAX_FUNCTION_TOOLS_BYTES && heap_now == 0);
+  cJSON_InitHooks(NULL);
+  live_session_destroy(f.session);
+  f.session = NULL;
   // One byte more, one tool more, or a repeated name is refused.
   CHECK(make_tools(tools, sizeof(tools), LIVE_MAX_FUNCTION_TOOLS,
                    LIVE_MAX_FUNCTION_TOOLS_BYTES + 1, false));
@@ -291,29 +324,10 @@ static int test_function_tool_limits(void) {
   CHECK(live_session_create(&config, &f.session) == LIVE_INVALID_ARGUMENT);
   CHECK(f.session == NULL);
 cleanup:
+  cJSON_InitHooks(NULL);
   cJSON_Delete(root);
   live_session_destroy(f.session);
   return failed;
-}
-
-/* cJSON's allocations, to see how large a tree grows. */
-static size_t heap_now, heap_peak;
-static void *counting_malloc(size_t size) {
-  size_t *block = malloc(sizeof(size_t) + size);
-  if (!block)
-    return NULL;
-  *block = size;
-  heap_now += size;
-  if (heap_now > heap_peak)
-    heap_peak = heap_now;
-  return block + 1;
-}
-static void counting_free(void *pointer) {
-  if (!pointer)
-    return;
-  size_t *block = (size_t *)pointer - 1;
-  heap_now -= *block;
-  free(block);
 }
 
 static bool strips(const char *json, const char *expected) {

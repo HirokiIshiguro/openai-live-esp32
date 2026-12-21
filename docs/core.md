@@ -198,7 +198,9 @@ The server repeats the session with its tools in events such as
 the length of the JSON. This fork's core parses an incoming event without the
 value of any `"tools"` array or object, which becomes `[]` or `{}`; the event
 callback still receives the event as it came. Applications that parse such
-events themselves can use `live_json_without_tools` in the same way.
+events themselves can use `live_json_without_tools` in the same way. The core
+also frees its tree of the session configuration once the offer is made, and
+lends it to the request instead of copying it.
 Raw or decoded NUL bytes and ambiguous lifecycle fields are rejected. JSON
 parsing allocates on the control path; the audio path uses bounded buffers.
 
