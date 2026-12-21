@@ -118,7 +118,7 @@ static live_result_t parse(const char *json, size_t length, cJSON **out) {
 
 static bool function_tools_valid(const cJSON *tools) {
   if (!cJSON_IsArray(tools) || cJSON_GetArraySize(tools) < 1 ||
-      cJSON_GetArraySize(tools) > 8)
+      cJSON_GetArraySize(tools) > LIVE_MAX_FUNCTION_TOOLS)
     return false;
   const cJSON *tool;
   cJSON_ArrayForEach(tool, tools) {
@@ -183,7 +183,8 @@ live_result_t live_session_create(const live_config_t *config,
       (config->responses_instructions &&
        strlen(config->responses_instructions) > 4096) ||
       (config->responses_tools_json &&
-       !text_fits(config->responses_tools_json, 4096)) ||
+       !text_fits(config->responses_tools_json,
+                  LIVE_MAX_FUNCTION_TOOLS_BYTES)) ||
       (config->idle_timeout_s &&
        (!config->wake_on_speech ||
         config->idle_timeout_s < LIVE_MIN_IDLE_TIMEOUT_S ||

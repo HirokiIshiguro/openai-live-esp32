@@ -216,6 +216,86 @@ cleanup:
   return failed;
 }
 
+/* Writes count function tools; the last description is padded so that the
+ * array has total bytes (no padding when total is 0). Returns the length. */
+static size_t make_tools(char *out, size_t capacity, int count, size_t total,
+                         bool duplicate) {
+  size_t length = 0;
+  out[length++] = '[';
+  for (int i = 0; i < count; ++i) {
+    int n = snprintf(out + length, capacity - length,
+                     "%s{\"type\":\"function\",\"name\":\"tool_%02d\","
+                     "\"description\":\"",
+                     i ? "," : "", duplicate && i ? 0 : i);
+    if (n < 0 || (size_t)n >= capacity - length)
+      return 0;
+    length += (size_t)n;
+    const char tail[] = "\",\"parameters\":{\"type\":\"object\"}}";
+    if (i == count - 1 && total) {
+      size_t needed = length + strlen(tail) + 1;
+      if (total < needed || total >= capacity)
+        return 0;
+      memset(out + length, 'd', total - needed);
+      length += total - needed;
+    }
+    if (length + strlen(tail) + 2 > capacity)
+      return 0;
+    memcpy(out + length, tail, strlen(tail));
+    length += strlen(tail);
+  }
+  out[length++] = ']';
+  out[length] = 0;
+  return length;
+}
+
+/* The fork raises upstream's eight tools in 4,096 bytes (openai-live #202). */
+static int test_function_tool_limits(void) {
+  static char tools[LIVE_MAX_FUNCTION_TOOLS_BYTES + 64];
+  int failed = 0;
+  fixture_t f = {0};
+  cJSON *root = NULL;
+  live_config_t config = {.model = "fixture-model",
+                          .responses_model = "fixture-responses",
+                          .responses_web_search = true,
+                          .responses_tools_json = tools,
+                          .send = send_message};
+  CHECK(make_tools(tools, sizeof(tools), LIVE_MAX_FUNCTION_TOOLS,
+                   LIVE_MAX_FUNCTION_TOOLS_BYTES,
+                   false) == LIVE_MAX_FUNCTION_TOOLS_BYTES);
+  CHECK(live_session_create(&config, &f.session) == LIVE_OK);
+  CHECK(live_session_offer(f.session, offer_sdp, buffer, sizeof(buffer)) ==
+        LIVE_OK);
+  root = cJSON_Parse(buffer);
+  const cJSON *responses =
+      get(get(get(root, "session"), "delegation"), "responses");
+  const cJSON *list = get(responses, "tools");
+  // The hosted web_search comes after the client tools and is not counted.
+  CHECK(cJSON_GetArraySize(list) == LIVE_MAX_FUNCTION_TOOLS + 1);
+  CHECK(equals(cJSON_GetArrayItem(list, LIVE_MAX_FUNCTION_TOOLS - 1), "name",
+               "tool_15"));
+  CHECK(equals(cJSON_GetArrayItem(list, LIVE_MAX_FUNCTION_TOOLS), "type",
+               "web_search"));
+  CHECK(cJSON_IsFalse(get(responses, "parallel_tool_calls")));
+  cJSON_Delete(root);
+  root = NULL;
+  live_session_destroy(f.session);
+  f.session = NULL;
+  // One byte more, one tool more, or a repeated name is refused.
+  CHECK(make_tools(tools, sizeof(tools), LIVE_MAX_FUNCTION_TOOLS,
+                   LIVE_MAX_FUNCTION_TOOLS_BYTES + 1, false));
+  CHECK(live_session_create(&config, &f.session) == LIVE_INVALID_ARGUMENT);
+  CHECK(
+      make_tools(tools, sizeof(tools), LIVE_MAX_FUNCTION_TOOLS + 1, 0, false));
+  CHECK(live_session_create(&config, &f.session) == LIVE_INVALID_ARGUMENT);
+  CHECK(make_tools(tools, sizeof(tools), 2, 0, true));
+  CHECK(live_session_create(&config, &f.session) == LIVE_INVALID_ARGUMENT);
+  CHECK(f.session == NULL);
+cleanup:
+  cJSON_Delete(root);
+  live_session_destroy(f.session);
+  return failed;
+}
+
 static int test_signaling_errors_and_retry(void) {
   int failed = 0;
   fixture_t f = {0};
@@ -572,6 +652,7 @@ int live_run_tests(bool verbose) {
       {"configuration and offer", test_configuration_and_offer},
       {"invalid configuration", test_invalid_configuration},
       {"optional Responses settings", test_responses_defaults},
+      {"function tool limits", test_function_tool_limits},
       {"signaling errors and retry", test_signaling_errors_and_retry},
       {"lifecycle and graceful close", test_lifecycle},
       {"forward compatible events", test_forward_compatible_events},

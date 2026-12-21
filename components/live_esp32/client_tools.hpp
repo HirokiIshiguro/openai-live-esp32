@@ -10,7 +10,7 @@ constexpr unsigned MAX_CALLS_PER_SESSION = 64;
 // The portable core performs its own strict validation before signaling.
 inline bool configure(const char *extra, bool photo, std::string &wire) {
   wire.clear();
-  if (extra && strlen(extra) > 4096)
+  if (extra && strlen(extra) > LIVE_MAX_FUNCTION_TOOLS_BYTES)
     return false;
   cJSON *all = cJSON_Parse(photo ? live_photo::TOOL_JSON : "[]");
   const char *end = nullptr;
@@ -39,11 +39,11 @@ inline bool configure(const char *extra, bool photo, std::string &wire) {
       ok = false;
     }
   }
-  if (ok && cJSON_GetArraySize(all) > 8)
+  if (ok && cJSON_GetArraySize(all) > LIVE_MAX_FUNCTION_TOOLS)
     ok = false;
   if (ok && cJSON_GetArraySize(all)) {
     char *json = cJSON_PrintUnformatted(all);
-    ok = json && strlen(json) <= 4096;
+    ok = json && strlen(json) <= LIVE_MAX_FUNCTION_TOOLS_BYTES;
     if (ok)
       wire = json;
     cJSON_free(json);

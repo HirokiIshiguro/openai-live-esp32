@@ -183,10 +183,16 @@ not zero. Model names start from configuration and update from server events.
 | SDP | 8 KiB |
 | Session ID and event type | 127 bytes |
 | Instructions | 4,096 bytes |
+| Responses client function tools | 16 tools in 8,192 bytes of JSON |
 | Transcript history | Eight blocks of 255 text bytes |
 | Deduplicated backend responses | 128 per session |
 
 These are SDK limits, not API limits. Larger valid API events can exceed them.
+Upstream allows eight client function tools in 4,096 bytes; this fork raises
+that to `LIVE_MAX_FUNCTION_TOOLS` (16) and `LIVE_MAX_FUNCTION_TOOLS_BYTES`
+(8,192) in `live.h`, for an application with ten tools in about 5 KB. The
+hosted `web_search` tool is not counted. The whole session request, with the
+SDP, the instructions and the tools, must still fit `LIVE_MAX_JSON_BYTES`.
 Raw or decoded NUL bytes and ambiguous lifecycle fields are rejected. JSON
 parsing allocates on the control path; the audio path uses bounded buffers.
 

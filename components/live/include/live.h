@@ -16,6 +16,10 @@ extern "C" {
 #define LIVE_MAX_JSON_BYTES 16384
 #define LIVE_MAX_SDP_BYTES 8192
 #define LIVE_MAX_COMMENTARY_BYTES 256
+/* Client function tools in responses_tools_json: their number, and the bytes
+ * of the JSON array without its NUL. */
+#define LIVE_MAX_FUNCTION_TOOLS 16
+#define LIVE_MAX_FUNCTION_TOOLS_BYTES 8192
 #define LIVE_MIN_IDLE_TIMEOUT_S 5
 #define LIVE_MAX_IDLE_TIMEOUT_S 60
 
@@ -64,8 +68,9 @@ typedef struct {
   const char *responses_instructions;
   bool responses_web_search; /* Enable hosted web_search with auto tool choice.
                               */
-  /* Optional JSON array of up to eight client function tools (4096 bytes).
-   * Copied and validated. Client tools are requested serially. */
+  /* Optional JSON array of up to LIVE_MAX_FUNCTION_TOOLS client function
+   * tools (LIVE_MAX_FUNCTION_TOOLS_BYTES). Copied and validated. Client tools
+   * are requested serially. The offer must still fit LIVE_MAX_JSON_BYTES. */
   const char *responses_tools_json;
   /* Wait for speech before starting inference. Keep sending microphone RTP.
    * A nonzero timeout returns to standby after 5..60 seconds without
