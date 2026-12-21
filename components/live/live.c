@@ -56,13 +56,15 @@ static const char *string_field(const cJSON *object, const char *name) {
   return cJSON_IsString(value) ? value->valuestring : NULL;
 }
 
-static live_result_t parse_value(const char *json, size_t length, cJSON **out) {
-  *out = NULL;
+/* Checks the whole text before cJSON allocates a tree or descends into it:
+ * the size, 32 nesting levels, raw and decoded NULs, and balanced brackets
+ * and quotes. live_session_receive() runs it on the event as received, so the
+ * "tools" values that live_json_without_tools() drops are checked too. */
+static live_result_t check_json(const char *json, size_t length) {
   if (!json || !length)
     return LIVE_INVALID_ARGUMENT;
   if (length > LIVE_MAX_JSON_BYTES)
     return LIVE_LIMIT_EXCEEDED;
-  /* Bound recursion before cJSON allocates a tree or descends into it. */
   unsigned depth = 0;
   bool quoted = false, escaped = false;
   for (size_t i = 0; i < length; ++i) {
@@ -95,6 +97,14 @@ static live_result_t parse_value(const char *json, size_t length, cJSON **out) {
   }
   if (depth || quoted)
     return LIVE_INVALID_JSON;
+  return LIVE_OK;
+}
+
+static live_result_t parse_value(const char *json, size_t length, cJSON **out) {
+  *out = NULL;
+  live_result_t checked = check_json(json, length);
+  if (checked != LIVE_OK)
+    return checked;
   const char *end = NULL;
   cJSON *root = cJSON_ParseWithLengthOpts(json, length, &end, false);
   if (!root)
@@ -502,9 +512,11 @@ live_result_t live_session_receive(live_session_t *s, const char *json,
       s->state != LIVE_CLOSING)
     return LIVE_INVALID_STATE;
   cJSON *root = NULL;
-  // The bound applies to the event as received, before the tools are dropped.
-  if (length > LIVE_MAX_JSON_BYTES)
-    return LIVE_LIMIT_EXCEEDED;
+  // The limits apply to the event as received, before the tools are dropped:
+  // the size, the nesting and the NULs inside "tools" count too.
+  live_result_t checked = check_json(json, length);
+  if (checked != LIVE_OK)
+    return checked;
   size_t stripped_length = 0;
   char *stripped = live_json_without_tools(json, length, &stripped_length);
   live_result_t result = stripped ? parse(stripped, stripped_length, &root)

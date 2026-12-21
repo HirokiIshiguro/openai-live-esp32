@@ -404,6 +404,23 @@ static int test_events_without_tools(void) {
   // The callback still sees the event as it came.
   CHECK(f.events == 1 && !strcmp(f.type, "session.started"));
   CHECK(!strncmp(f.event, event, sizeof(f.event) - 1));
+  // The values left out of the tree are still checked: a decoded NUL and
+  // nesting past 32 levels inside "tools" reject the event.
+  static const char nul[] = "{\"type\":\"test\",\"tools\":[\"\\u0000\"]}";
+  CHECK(live_session_receive(f.session, nul, strlen(nul)) == LIVE_INVALID_JSON);
+  for (int levels = 32; levels <= 33; ++levels) {
+    // The outer object is one level; the arrays in "tools" are the rest.
+    n = snprintf(event, sizeof(event), "{\"type\":\"test\",\"tools\":");
+    length = (size_t)n;
+    for (int i = 1; i < levels; ++i)
+      event[length++] = '[';
+    for (int i = 1; i < levels; ++i)
+      event[length++] = ']';
+    event[length++] = '}';
+    CHECK(live_session_receive(f.session, event, length) ==
+          (levels > 32 ? LIVE_LIMIT_EXCEEDED : LIVE_OK));
+  }
+  CHECK(f.events == 2 && !strcmp(f.type, "test"));
 cleanup:
   cJSON_InitHooks(NULL);
   cJSON_Delete(full);

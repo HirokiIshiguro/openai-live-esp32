@@ -109,7 +109,8 @@ live_result_t live_session_receive(live_session_t *session, const char *json,
  * every "tools" key that is an array or an object becomes [] or {}. Events
  * such as session.started and session.closed repeat the whole session with its
  * tools; a cJSON tree of them takes several times their length. The core
- * parses incoming events this way; the dropped values are not validated.
+ * parses incoming events this way, after it checks the size, the nesting and
+ * the NULs of the whole event; this function does not check them.
  * Returns a NUL-terminated copy from malloc()
  * and its length in *out_length; release it with free(). Returns NULL when
  * there is nothing to drop, the JSON is not balanced, or there is no memory:

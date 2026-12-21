@@ -197,8 +197,10 @@ The server repeats the session with its tools in events such as
 `session.started` and `session.closed`, and a cJSON tree takes several times
 the length of the JSON. This fork's core parses an incoming event without the
 value of any `"tools"` array or object, which becomes `[]` or `{}`; the event
-callback still receives the event as it came. Applications that parse such
-events themselves can use `live_json_without_tools` in the same way. The core
+callback still receives the event as it came. The size, nesting and NUL
+limits above are checked on the whole event first, so the dropped values are
+held to them too. Applications that parse such events themselves can use
+`live_json_without_tools` in the same way, after the same checks. The core
 also frees its tree of the session configuration once the offer is made, and
 lends it to the request instead of copying it.
 Raw or decoded NUL bytes and ambiguous lifecycle fields are rejected. JSON
