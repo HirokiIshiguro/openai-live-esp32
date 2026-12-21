@@ -289,5 +289,10 @@ ICE diagnostics can be enabled with `-DLIVE_PEER_TRACE_ICE=ON` for a host build
 or `CONFIG_LIVE_PEER_TRACE_ICE=y` for ESP-IDF. They record response-validation
 flags and timing, not addresses, transaction IDs or credentials. Peer failure
 logs capture the call site, consent age, transport states and latest UDP error
-before teardown. Repeated temporary send errors are logged at powers of two to
+before teardown. Once the answer was taken, they also list what ICE had
+(`agent_describe()`): the local and remote candidates with their addresses, the
+answer's candidates that cannot be used (TCP, IPv6, DNS names, other components),
+each checked pair with its requests and responses, the STUN counts and why the
+checks ended. Each line is shorter than 120 characters, so a log that cuts long
+lines keeps every value; credentials are never logged. Repeated temporary send errors are logged at powers of two to
 avoid saturating the serial console; the cumulative error count is retained.

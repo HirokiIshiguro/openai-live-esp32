@@ -48,7 +48,9 @@ struct IceCandidatePair {
   IceCandidateState state;
   IceCandidate *local;
   IceCandidate *remote;
-  int conncheck;
+  /* Binding requests sent on this pair and the authenticated responses to
+     them, for the log of a failure (agent_describe). */
+  uint16_t requests, responses;
   uint64_t priority;
 };
 

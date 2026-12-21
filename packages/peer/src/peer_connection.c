@@ -116,14 +116,32 @@ static void release(PeerConnection *pc) {
   mbedtls_platform_zeroize(pc->decoder.pending, sizeof(pc->decoder.pending));
   pc->decoder.buffered = 0;
 }
+static void log_line(const char *line, void *ctx) {
+  (void)ctx;
+  LOGE("%s", line);
+}
+/* The log of a failure is split into lines shorter than AGENT_DESCRIBE_LINE:
+ * a log that cuts long lines (the RX72N board cuts at 128 characters of
+ * text) then keeps every value. */
 static int fail_at(PeerConnection *pc, const char *site, int line) {
-  LOGE("peer failure site=%s:%d state=%d consent_age_ms=%lu revoked=%d "
-       "dtls=%d sctp_failed=%d udp_errno=%d udp_errors=%lu",
-       site, line, pc->state,
-       (unsigned long)(ports_get_epoch_time() - pc->agent.last_consent),
-       pc->agent.consent_revoked, pc->dtls.state, pc->sctp.failed,
+  uint32_t now = ports_get_epoch_time();
+  char consent_age[12] = "-", checking[12] = "-";
+  if (pc->agent.last_consent)
+    snprintf(consent_age, sizeof(consent_age), "%lu",
+             (unsigned long)(uint32_t)(now - pc->agent.last_consent));
+  if (pc->remote_set)
+    snprintf(checking, sizeof(checking), "%lu",
+             (unsigned long)(uint32_t)(now - pc->check_started));
+  LOGE("peer failure site=%s:%d state=%d dtls=%d sctp_failed=%d", site, line,
+       pc->state, pc->dtls.state, pc->sctp.failed);
+  LOGE("peer failure consent_age_ms=%s revoked=%d udp_errno=%d "
+       "udp_errors=%lu since_answer_ms=%s",
+       consent_age, pc->agent.consent_revoked,
        pc->agent.udp_sockets[0].last_send_errno,
-       (unsigned long)pc->agent.udp_sockets[0].send_errors);
+       (unsigned long)pc->agent.udp_sockets[0].send_errors, checking);
+  /* ICE has candidates to tell only after the answer was taken. */
+  if (pc->remote_set)
+    agent_describe(&pc->agent, now, log_line, NULL);
   release(pc);
   transition(pc, PEER_CONNECTION_FAILED);
   return -1;
@@ -362,6 +380,10 @@ int peer_connection_set_remote_description_n(PeerConnection *pc,
   memcpy(pc->agent.remote_ufrag, remote.ufrag, sizeof(remote.ufrag));
   memcpy(pc->agent.remote_upwd, remote.password, sizeof(remote.password));
   pc->agent.remote_candidates_count = (int)remote.candidate_count;
+  pc->agent.diag.skipped_tcp = remote.skipped_tcp;
+  pc->agent.diag.skipped_ipv6 = remote.skipped_ipv6;
+  pc->agent.diag.skipped_name = remote.skipped_name;
+  pc->agent.diag.skipped_other = remote.skipped_other;
   memcpy(pc->agent.remote_candidates, remote.candidates,
          remote.candidate_count * sizeof(IceCandidate));
   pc->sctp.remote_port = remote.sctp_port;

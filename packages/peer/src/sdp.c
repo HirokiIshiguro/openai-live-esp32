@@ -174,6 +174,37 @@ static int h264_fmtp(char *line) {
   }
   return mode == 1 && profile == 1 && asymmetry <= 1 ? 0 : -1;
 }
+/* Count a candidate that ice_candidate_from_description() found valid but
+ * unusable, by why: TCP, an IPv6 address, a DNS name, or else another
+ * component. For the log of a failure only. */
+static void count_skipped(PeerSdp *s, const char *line) {
+  const char *field[5];
+  size_t length[5], count = 0;
+  for (const char *p = line + 12; *p && count < 5;) {
+    while (*p == ' ' || *p == '\t')
+      ++p;
+    const char *start = p;
+    while (*p && *p != ' ' && *p != '\t')
+      ++p;
+    if (p == start)
+      break;
+    field[count] = start;
+    length[count++] = (size_t)(p - start);
+  }
+  uint8_t *kind = &s->skipped_other;
+  if (count > 2 && length[2] == 3 && !strncasecmp(field[2], "TCP", 3))
+    kind = &s->skipped_tcp;
+  else if (count > 4 && memchr(field[4], ':', length[4]))
+    kind = &s->skipped_ipv6;
+  else if (count > 4)
+    for (size_t i = 0; i < length[4]; ++i)
+      if (isalpha((unsigned char)field[4][i])) {
+        kind = &s->skipped_name;
+        break;
+      }
+  if (*kind < UINT8_MAX)
+    ++*kind;
+}
 int peer_sdp_parse(const char *data, size_t size, PeerSdp *out) {
   if (!data || !out || size < 5 || size >= PEER_SDP_LIMIT ||
       memchr(data, 0, size) || memcmp(data, "v=0\r\n", 5))
@@ -357,8 +388,11 @@ int peer_sdp_parse(const char *data, size_t size, PeerSdp *out) {
         return -1;
       /* Only the offered BUNDLE tag supplies the selected transport. Validate
        * legacy repeats, but never probe addresses from non-tag sections. */
-      if (candidate_result > 0 || section != (s.audio ? 1 : 2))
+      if (candidate_result > 0 || section != (s.audio ? 1 : 2)) {
+        if (candidate_result > 0 && section == (s.audio ? 1 : 2))
+          count_skipped(&s, line);
         continue;
+      }
       size_t i;
       for (i = 0; i < s.candidate_count; ++i)
         if (addr_equal(&c.addr, &s.candidates[i].addr))

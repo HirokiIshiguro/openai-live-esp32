@@ -217,6 +217,24 @@ static void candidates(void) {
   build(TRANSPORT, CANDIDATE, "");
   replace("typ host", "typ srflx");
   parse("missing related address", 0);
+  /* Valid candidates that cannot be used are counted by why, for the log
+     of a failure; those outside the BUNDLE tag are not counted. */
+  build("",
+        TRANSPORT CANDIDATE
+        "a=candidate:2 1 TCP 12344 192.0.2.2 443 typ host tcptype passive\r\n"
+        "a=candidate:3 1 udp 12343 2001:db8::1 3478 typ host\r\n"
+        "a=candidate:4 1 UDP 12342 peer.example 3478 typ host\r\n"
+        "a=candidate:5 2 UDP 12341 192.0.2.5 3479 typ host\r\n"
+        "a=candidate:6 1 tcp 12340 2001:db8::2 443 typ host tcptype so\r\n",
+        TRANSPORT "a=candidate:7 1 TCP 1 192.0.2.7 443 typ host tcptype "
+                  "active\r\n");
+  s = parse("unusable candidates counted by why", 1);
+  CHECK(s.candidate_count == 1 && s.skipped_tcp == 2 && s.skipped_ipv6 == 1 &&
+        s.skipped_name == 1 && s.skipped_other == 1);
+  build(TRANSPORT, CANDIDATE, "");
+  s = parse("no unusable candidates", 1);
+  CHECK(!s.skipped_tcp && !s.skipped_ipv6 && !s.skipped_name &&
+        !s.skipped_other);
 }
 static void public_atomicity(void) {
   CHECK(peer_init() == 0);
