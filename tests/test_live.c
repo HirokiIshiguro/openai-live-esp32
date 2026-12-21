@@ -216,6 +216,218 @@ cleanup:
   return failed;
 }
 
+/* cJSON's allocations, to see how large a tree grows. */
+static size_t heap_now, heap_peak;
+static void *counting_malloc(size_t size) {
+  size_t *block = malloc(sizeof(size_t) + size);
+  if (!block)
+    return NULL;
+  *block = size;
+  heap_now += size;
+  if (heap_now > heap_peak)
+    heap_peak = heap_now;
+  return block + 1;
+}
+static void counting_free(void *pointer) {
+  if (!pointer)
+    return;
+  size_t *block = (size_t *)pointer - 1;
+  heap_now -= *block;
+  free(block);
+}
+
+/* Writes count function tools; the last description is padded so that the
+ * array has total bytes (no padding when total is 0). Returns the length. */
+static size_t make_tools(char *out, size_t capacity, int count, size_t total,
+                         bool duplicate) {
+  size_t length = 0;
+  out[length++] = '[';
+  for (int i = 0; i < count; ++i) {
+    int n = snprintf(out + length, capacity - length,
+                     "%s{\"type\":\"function\",\"name\":\"tool_%02d\","
+                     "\"description\":\"",
+                     i ? "," : "", duplicate && i ? 0 : i);
+    if (n < 0 || (size_t)n >= capacity - length)
+      return 0;
+    length += (size_t)n;
+    const char tail[] = "\",\"parameters\":{\"type\":\"object\"}}";
+    if (i == count - 1 && total) {
+      size_t needed = length + strlen(tail) + 1;
+      if (total < needed || total >= capacity)
+        return 0;
+      memset(out + length, 'd', total - needed);
+      length += total - needed;
+    }
+    if (length + strlen(tail) + 2 > capacity)
+      return 0;
+    memcpy(out + length, tail, strlen(tail));
+    length += strlen(tail);
+  }
+  out[length++] = ']';
+  out[length] = 0;
+  return length;
+}
+
+/* The fork raises upstream's eight tools in 4,096 bytes (openai-live #202). */
+static int test_function_tool_limits(void) {
+  static char tools[LIVE_MAX_FUNCTION_TOOLS_BYTES + 64];
+  int failed = 0;
+  fixture_t f = {0};
+  cJSON *root = NULL;
+  cJSON_Hooks hooks = {counting_malloc, counting_free};
+  live_config_t config = {.model = "fixture-model",
+                          .responses_model = "fixture-responses",
+                          .responses_web_search = true,
+                          .responses_tools_json = tools,
+                          .send = send_message};
+  CHECK(make_tools(tools, sizeof(tools), LIVE_MAX_FUNCTION_TOOLS,
+                   LIVE_MAX_FUNCTION_TOOLS_BYTES,
+                   false) == LIVE_MAX_FUNCTION_TOOLS_BYTES);
+  CHECK(live_session_create(&config, &f.session) == LIVE_OK);
+  CHECK(live_session_offer(f.session, offer_sdp, buffer, sizeof(buffer)) ==
+        LIVE_OK);
+  root = cJSON_Parse(buffer);
+  const cJSON *responses =
+      get(get(get(root, "session"), "delegation"), "responses");
+  const cJSON *list = get(responses, "tools");
+  // The hosted web_search comes after the client tools and is not counted.
+  CHECK(cJSON_GetArraySize(list) == LIVE_MAX_FUNCTION_TOOLS + 1);
+  CHECK(equals(cJSON_GetArrayItem(list, LIVE_MAX_FUNCTION_TOOLS - 1), "name",
+               "tool_15"));
+  CHECK(equals(cJSON_GetArrayItem(list, LIVE_MAX_FUNCTION_TOOLS), "type",
+               "web_search"));
+  CHECK(cJSON_IsFalse(get(responses, "parallel_tool_calls")));
+  cJSON_Delete(root);
+  root = NULL;
+  live_session_destroy(f.session);
+  f.session = NULL;
+  // The configuration's tree is freed by the offer, not kept for the
+  // session (openai-live #202).
+  cJSON_InitHooks(&hooks);
+  heap_now = heap_peak = 0;
+  CHECK(live_session_create(&config, &f.session) == LIVE_OK);
+  size_t configured = heap_now;
+  CHECK(live_session_offer(f.session, offer_sdp, buffer, sizeof(buffer)) ==
+        LIVE_OK);
+  CHECK(configured > LIVE_MAX_FUNCTION_TOOLS_BYTES && heap_now == 0);
+  cJSON_InitHooks(NULL);
+  live_session_destroy(f.session);
+  f.session = NULL;
+  // One byte more, one tool more, or a repeated name is refused.
+  CHECK(make_tools(tools, sizeof(tools), LIVE_MAX_FUNCTION_TOOLS,
+                   LIVE_MAX_FUNCTION_TOOLS_BYTES + 1, false));
+  CHECK(live_session_create(&config, &f.session) == LIVE_INVALID_ARGUMENT);
+  CHECK(
+      make_tools(tools, sizeof(tools), LIVE_MAX_FUNCTION_TOOLS + 1, 0, false));
+  CHECK(live_session_create(&config, &f.session) == LIVE_INVALID_ARGUMENT);
+  CHECK(make_tools(tools, sizeof(tools), 2, 0, true));
+  CHECK(live_session_create(&config, &f.session) == LIVE_INVALID_ARGUMENT);
+  CHECK(f.session == NULL);
+cleanup:
+  cJSON_InitHooks(NULL);
+  cJSON_Delete(root);
+  live_session_destroy(f.session);
+  return failed;
+}
+
+static bool strips(const char *json, const char *expected) {
+  size_t length = 0;
+  char *copy = live_json_without_tools(json, strlen(json), &length);
+  bool same =
+      expected ? copy && length == strlen(expected) && !strcmp(copy, expected)
+               : !copy;
+  free(copy);
+  return same;
+}
+
+/* The server repeats the session with its function definitions in
+ * session.started and session.closed; the core leaves them out of its tree
+ * (openai-live #202). */
+static int test_events_without_tools(void) {
+  static char event[LIVE_MAX_JSON_BYTES];
+  int failed = 0;
+  fixture_t f = {0};
+  cJSON *full = NULL;
+  cJSON_Hooks hooks = {counting_malloc, counting_free};
+  CHECK(strips("{\"a\":{\"tools\" : [{\"x\":\"]\\\"}\"}],\"b\":1}}",
+               "{\"a\":{\"tools\" : [],\"b\":1}}"));
+  CHECK(strips("{\"tools\":{\"k\":[1,{}]},\"t\":[\"tools\"]}",
+               "{\"tools\":{},\"t\":[\"tools\"]}"));
+  // Text that only looks like the key, a scalar value, nothing to drop.
+  CHECK(strips("{\"say\":\"\\\"tools\\\":[1]\",\"tools\":null}", NULL));
+  CHECK(strips("{\"tools\":[]}", NULL));
+  // Not balanced, or with a NUL byte: left for the parser to reject.
+  CHECK(strips("{\"tools\":[{\"a\":1}}", NULL));
+  CHECK(strips("{\"tools\":[\"open]}", NULL));
+  CHECK(!live_json_without_tools("{\"tools\":[1]}\0", 14, &(size_t){0}));
+
+  CHECK(!make_waiting(&f));
+  int n = snprintf(event, sizeof(event),
+                   "{\"type\":\"session.started\",\"session\":{\"id\":"
+                   "\"opaque-42\",\"model\":\"fixture-model\",\"delegation\":"
+                   "{\"type\":\"responses\",\"responses\":{\"model\":"
+                   "\"fixture-responses\",\"tools\":");
+  CHECK(n > 0);
+  size_t length = (size_t)n;
+  // Schemas of many small values, as the board's tools are.
+  for (int i = 0; i < LIVE_MAX_FUNCTION_TOOLS; ++i) {
+    n = snprintf(
+        event + length, sizeof(event) - length,
+        "%s{\"type\":\"function\",\"name\":\"tool_%02d\",\"parameters\":"
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":"
+        "\"integer\"},\"b\":{\"type\":\"string\",\"enum\":[\"x\",\"y\","
+        "\"z\"]}},\"required\":[\"a\",\"b\"],\"additionalProperties\":"
+        "false},\"strict\":true}",
+        i ? "," : "[", i);
+    CHECK(n > 0 && (size_t)n < sizeof(event) - length);
+    length += (size_t)n;
+  }
+  CHECK(length + 6 < sizeof(event));
+  memcpy(event + length, "]}}}}", 6);
+  length += 5;
+  cJSON_InitHooks(&hooks);
+  heap_now = heap_peak = 0;
+  full = cJSON_ParseWithLength(event, length);
+  size_t full_peak = heap_peak;
+  cJSON_Delete(full);
+  full = NULL;
+  heap_now = heap_peak = 0;
+  live_result_t result = live_session_receive(f.session, event, length);
+  size_t receive_peak = heap_peak;
+  cJSON_InitHooks(NULL);
+  // A tree of the whole event takes several times its length; the tree of
+  // the event without its tools is a small part of that.
+  CHECK(full_peak > 3 * length);
+  CHECK(receive_peak < 1024 && 10 * receive_peak < full_peak);
+  CHECK(result == LIVE_OK);
+  CHECK(live_session_state(f.session) == LIVE_ACTIVE);
+  // The callback still sees the event as it came.
+  CHECK(f.events == 1 && !strcmp(f.type, "session.started"));
+  CHECK(!strncmp(f.event, event, sizeof(f.event) - 1));
+  // The values left out of the tree are still checked: a decoded NUL and
+  // nesting past 32 levels inside "tools" reject the event.
+  static const char nul[] = "{\"type\":\"test\",\"tools\":[\"\\u0000\"]}";
+  CHECK(live_session_receive(f.session, nul, strlen(nul)) == LIVE_INVALID_JSON);
+  for (int levels = 32; levels <= 33; ++levels) {
+    // The outer object is one level; the arrays in "tools" are the rest.
+    n = snprintf(event, sizeof(event), "{\"type\":\"test\",\"tools\":");
+    length = (size_t)n;
+    for (int i = 1; i < levels; ++i)
+      event[length++] = '[';
+    for (int i = 1; i < levels; ++i)
+      event[length++] = ']';
+    event[length++] = '}';
+    CHECK(live_session_receive(f.session, event, length) ==
+          (levels > 32 ? LIVE_LIMIT_EXCEEDED : LIVE_OK));
+  }
+  CHECK(f.events == 2 && !strcmp(f.type, "test"));
+cleanup:
+  cJSON_InitHooks(NULL);
+  cJSON_Delete(full);
+  live_session_destroy(f.session);
+  return failed;
+}
+
 static int test_signaling_errors_and_retry(void) {
   int failed = 0;
   fixture_t f = {0};
@@ -572,6 +784,8 @@ int live_run_tests(bool verbose) {
       {"configuration and offer", test_configuration_and_offer},
       {"invalid configuration", test_invalid_configuration},
       {"optional Responses settings", test_responses_defaults},
+      {"function tool limits", test_function_tool_limits},
+      {"events without tools", test_events_without_tools},
       {"signaling errors and retry", test_signaling_errors_and_retry},
       {"lifecycle and graceful close", test_lifecycle},
       {"forward compatible events", test_forward_compatible_events},

@@ -16,7 +16,10 @@ enum inference_state {
 };
 
 struct live_session {
+  /* The session configuration, kept only until the offer is made: with the
+   * function definitions its tree is large (openai-live #202). */
   cJSON *config;
+  bool responses; // Responses delegation, for live_session_response_item.
   live_send_fn send;
   live_event_fn on_event;
   void *context;
@@ -53,13 +56,15 @@ static const char *string_field(const cJSON *object, const char *name) {
   return cJSON_IsString(value) ? value->valuestring : NULL;
 }
 
-static live_result_t parse_value(const char *json, size_t length, cJSON **out) {
-  *out = NULL;
+/* Checks the whole text before cJSON allocates a tree or descends into it:
+ * the size, 32 nesting levels, raw and decoded NULs, and balanced brackets
+ * and quotes. live_session_receive() runs it on the event as received, so the
+ * "tools" values that live_json_without_tools() drops are checked too. */
+static live_result_t check_json(const char *json, size_t length) {
   if (!json || !length)
     return LIVE_INVALID_ARGUMENT;
   if (length > LIVE_MAX_JSON_BYTES)
     return LIVE_LIMIT_EXCEEDED;
-  /* Bound recursion before cJSON allocates a tree or descends into it. */
   unsigned depth = 0;
   bool quoted = false, escaped = false;
   for (size_t i = 0; i < length; ++i) {
@@ -92,6 +97,14 @@ static live_result_t parse_value(const char *json, size_t length, cJSON **out) {
   }
   if (depth || quoted)
     return LIVE_INVALID_JSON;
+  return LIVE_OK;
+}
+
+static live_result_t parse_value(const char *json, size_t length, cJSON **out) {
+  *out = NULL;
+  live_result_t checked = check_json(json, length);
+  if (checked != LIVE_OK)
+    return checked;
   const char *end = NULL;
   cJSON *root = cJSON_ParseWithLengthOpts(json, length, &end, false);
   if (!root)
@@ -106,6 +119,117 @@ static live_result_t parse_value(const char *json, size_t length, cJSON **out) {
   return LIVE_OK;
 }
 
+/* Index after the string that starts at json[i], or 0 if it does not end. */
+static size_t skip_string(const char *json, size_t length, size_t i) {
+  for (++i; i < length; ++i) {
+    if (json[i] == '\\')
+      ++i;
+    else if (json[i] == '"')
+      return i + 1;
+  }
+  return 0;
+}
+
+static size_t skip_space(const char *json, size_t length, size_t i) {
+  while (i < length && (json[i] == ' ' || json[i] == '\t' || json[i] == '\n' ||
+                        json[i] == '\r'))
+    ++i;
+  return i;
+}
+
+/* Index after the array or object that starts at json[i], or 0 when it does
+ * not end, its brackets do not match, or it nests deeper than 64 levels. */
+static size_t skip_container(const char *json, size_t length, size_t i) {
+  uint64_t arrays = 0; // One bit a level: 1 for an array, 0 for an object.
+  unsigned depth = 0;
+  while (i < length) {
+    char c = json[i];
+    if (c == '"') {
+      i = skip_string(json, length, i);
+      if (!i)
+        return 0;
+      continue;
+    }
+    if (c == '[' || c == '{') {
+      if (depth == 64)
+        return 0;
+      arrays = (arrays << 1) | (uint64_t)(c == '[');
+      ++depth;
+    } else if (c == ']' || c == '}') {
+      if (!depth || (int)(arrays & 1) != (c == ']'))
+        return 0;
+      arrays >>= 1;
+      if (!--depth)
+        return i + 1;
+    }
+    ++i;
+  }
+  return 0;
+}
+
+/* Writes json without the "tools" containers into out (when not NULL) and
+ * returns the length, or 0 when json is not balanced. *dropped counts the
+ * bytes left out. A string followed by ':' is a key; strings are skipped
+ * whole, so "tools" inside text is never taken for a key. */
+static size_t strip_tools(const char *json, size_t length, char *out,
+                          size_t *dropped) {
+  static const char key[] = "\"tools\"";
+  size_t written = 0, copied = 0, i = 0;
+  *dropped = 0;
+  while (i < length) {
+    if (json[i] != '"') {
+      ++i;
+      continue;
+    }
+    size_t end = skip_string(json, length, i);
+    if (!end)
+      return 0;
+    size_t colon = skip_space(json, length, end);
+    if (end - i == sizeof(key) - 1 && !memcmp(json + i, key, end - i) &&
+        colon < length && json[colon] == ':') {
+      size_t value = skip_space(json, length, colon + 1);
+      if (value < length && (json[value] == '[' || json[value] == '{')) {
+        size_t after = skip_container(json, length, value);
+        if (!after)
+          return 0;
+        if (out) {
+          memcpy(out + written, json + copied, value + 1 - copied);
+          out[written + value + 1 - copied] = json[value] == '[' ? ']' : '}';
+        }
+        written += value + 2 - copied;
+        *dropped += after - value - 2;
+        copied = i = after;
+        continue;
+      }
+    }
+    i = end;
+  }
+  if (out)
+    memcpy(out + written, json + copied, length - copied);
+  return written + length - copied;
+}
+
+char *live_json_without_tools(const char *json, size_t length,
+                              size_t *out_length) {
+  size_t dropped = 0;
+  if (!json || !out_length)
+    return NULL;
+  *out_length = 0;
+  // Keep rejecting NUL bytes even where the tools would be dropped.
+  if (memchr(json, 0, length))
+    return NULL;
+  size_t size = strip_tools(json, length, NULL, &dropped);
+  if (!size || !dropped)
+    return NULL;
+  char *copy = malloc(size + 1);
+  if (!copy)
+    return NULL;
+  strip_tools(json, length, copy, &dropped);
+  copy[size] = 0;
+  *out_length = size;
+  return copy;
+}
+
 static live_result_t parse(const char *json, size_t length, cJSON **out) {
   live_result_t result = parse_value(json, length, out);
   if (result == LIVE_OK && !cJSON_IsObject(*out)) {
@@ -118,7 +242,7 @@ static live_result_t parse(const char *json, size_t length, cJSON **out) {
 
 static bool function_tools_valid(const cJSON *tools) {
   if (!cJSON_IsArray(tools) || cJSON_GetArraySize(tools) < 1 ||
-      cJSON_GetArraySize(tools) > 8)
+      cJSON_GetArraySize(tools) > LIVE_MAX_FUNCTION_TOOLS)
     return false;
   const cJSON *tool;
   cJSON_ArrayForEach(tool, tools) {
@@ -183,7 +307,8 @@ live_result_t live_session_create(const live_config_t *config,
       (config->responses_instructions &&
        strlen(config->responses_instructions) > 4096) ||
       (config->responses_tools_json &&
-       !text_fits(config->responses_tools_json, 4096)) ||
+       !text_fits(config->responses_tools_json,
+                  LIVE_MAX_FUNCTION_TOOLS_BYTES)) ||
       (config->idle_timeout_s &&
        (!config->wake_on_speech ||
         config->idle_timeout_s < LIVE_MIN_IDLE_TIMEOUT_S ||
@@ -283,6 +408,7 @@ live_result_t live_session_create(const live_config_t *config,
       }
     }
   }
+  s->responses = config->responses_model != NULL;
   *out = s;
   return LIVE_OK;
 oom:
@@ -317,15 +443,9 @@ live_result_t live_session_offer(live_session_t *s, const char *sdp, char *out,
     return LIVE_BUSY;
   if (s->state != LIVE_NEW)
     return LIVE_INVALID_STATE;
+  // The configuration is lent to the request, not copied, and taken back.
   cJSON *root = cJSON_CreateObject();
-  cJSON *config = cJSON_Duplicate(s->config, true);
-  if (!root || !config) {
-    cJSON_Delete(root);
-    cJSON_Delete(config);
-    return LIVE_OUT_OF_MEMORY;
-  }
-  if (!cJSON_AddItemToObject(root, "session", config)) {
-    cJSON_Delete(config);
+  if (!root || !cJSON_AddItemToObject(root, "session", s->config)) {
     cJSON_Delete(root);
     return LIVE_OUT_OF_MEMORY;
   }
@@ -334,9 +454,14 @@ live_result_t live_session_offer(live_session_t *s, const char *sdp, char *out,
   if (transport && cJSON_AddStringToObject(transport, "type", "webrtc") &&
       cJSON_AddStringToObject(transport, "sdp", sdp))
     result = copy_json(root, out, capacity);
+  cJSON_DetachItemFromObjectCaseSensitive(root, "session");
   cJSON_Delete(root);
-  if (result == LIVE_OK)
+  if (result == LIVE_OK) {
+    // A session makes one offer; nothing reads the configuration after it.
+    cJSON_Delete(s->config);
+    s->config = NULL;
     s->state = LIVE_SIGNALING;
+  }
   return result;
 }
 
@@ -387,7 +512,16 @@ live_result_t live_session_receive(live_session_t *s, const char *json,
       s->state != LIVE_CLOSING)
     return LIVE_INVALID_STATE;
   cJSON *root = NULL;
-  live_result_t result = parse(json, length, &root);
+  // The limits apply to the event as received, before the tools are dropped:
+  // the size, the nesting and the NULs inside "tools" count too.
+  live_result_t checked = check_json(json, length);
+  if (checked != LIVE_OK)
+    return checked;
+  size_t stripped_length = 0;
+  char *stripped = live_json_without_tools(json, length, &stripped_length);
+  live_result_t result = stripped ? parse(stripped, stripped_length, &root)
+                                  : parse(json, length, &root);
+  free(stripped);
   if (result != LIVE_OK)
     return result;
   const char *type = string_field(root, "type");
@@ -499,9 +633,7 @@ live_result_t live_session_commentary(live_session_t *s, const char *text) {
 }
 
 static bool responses_enabled(const live_session_t *s) {
-  const char *type =
-      s ? string_field(field(s->config, "delegation"), "type") : NULL;
-  return type && !strcmp(type, "responses");
+  return s && s->responses;
 }
 
 live_result_t live_session_response_item(live_session_t *s, const char *json,
