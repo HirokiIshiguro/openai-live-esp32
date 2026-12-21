@@ -193,6 +193,12 @@ that to `LIVE_MAX_FUNCTION_TOOLS` (16) and `LIVE_MAX_FUNCTION_TOOLS_BYTES`
 (8,192) in `live.h`, for an application with ten tools in about 5 KB. The
 hosted `web_search` tool is not counted. The whole session request, with the
 SDP, the instructions and the tools, must still fit `LIVE_MAX_JSON_BYTES`.
+The server repeats the session with its tools in events such as
+`session.started` and `session.closed`, and a cJSON tree takes several times
+the length of the JSON. This fork's core parses an incoming event without the
+value of any `"tools"` array or object, which becomes `[]` or `{}`; the event
+callback still receives the event as it came. Applications that parse such
+events themselves can use `live_json_without_tools` in the same way.
 Raw or decoded NUL bytes and ambiguous lifecycle fields are rejected. JSON
 parsing allocates on the control path; the audio path uses bounded buffers.
 

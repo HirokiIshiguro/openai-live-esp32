@@ -105,6 +105,17 @@ live_result_t live_session_answer(live_session_t *session, int http_status,
  * the WebRTC data channel. Incoming payloads have a 16 KiB / 32-level bound. */
 live_result_t live_session_receive(live_session_t *session, const char *json,
                                    size_t length);
+/* An event without the function definitions the server echoes: the value of
+ * every "tools" key that is an array or an object becomes [] or {}. Events
+ * such as session.started and session.closed repeat the whole session with its
+ * tools; a cJSON tree of them takes several times their length. The core
+ * parses incoming events this way; the dropped values are not validated.
+ * Returns a NUL-terminated copy from malloc()
+ * and its length in *out_length; release it with free(). Returns NULL when
+ * there is nothing to drop, the JSON is not balanced, or there is no memory:
+ * use json as it is then. */
+char *live_json_without_tools(const char *json, size_t length,
+                              size_t *out_length);
 live_result_t live_session_mute(live_session_t *session, bool muted);
 /* Append short speakable context to the frontend while inference is awake.
  * Text must be nonempty and at most LIVE_MAX_COMMENTARY_BYTES. The model may

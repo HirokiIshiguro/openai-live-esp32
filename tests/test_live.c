@@ -296,6 +296,107 @@ cleanup:
   return failed;
 }
 
+/* cJSON's allocations, to see how large a tree grows. */
+static size_t heap_now, heap_peak;
+static void *counting_malloc(size_t size) {
+  size_t *block = malloc(sizeof(size_t) + size);
+  if (!block)
+    return NULL;
+  *block = size;
+  heap_now += size;
+  if (heap_now > heap_peak)
+    heap_peak = heap_now;
+  return block + 1;
+}
+static void counting_free(void *pointer) {
+  if (!pointer)
+    return;
+  size_t *block = (size_t *)pointer - 1;
+  heap_now -= *block;
+  free(block);
+}
+
+static bool strips(const char *json, const char *expected) {
+  size_t length = 0;
+  char *copy = live_json_without_tools(json, strlen(json), &length);
+  bool same =
+      expected ? copy && length == strlen(expected) && !strcmp(copy, expected)
+               : !copy;
+  free(copy);
+  return same;
+}
+
+/* The server repeats the session with its function definitions in
+ * session.started and session.closed; the core leaves them out of its tree
+ * (openai-live #202). */
+static int test_events_without_tools(void) {
+  static char event[LIVE_MAX_JSON_BYTES];
+  int failed = 0;
+  fixture_t f = {0};
+  cJSON *full = NULL;
+  cJSON_Hooks hooks = {counting_malloc, counting_free};
+  CHECK(strips("{\"a\":{\"tools\" : [{\"x\":\"]\\\"}\"}],\"b\":1}}",
+               "{\"a\":{\"tools\" : [],\"b\":1}}"));
+  CHECK(strips("{\"tools\":{\"k\":[1,{}]},\"t\":[\"tools\"]}",
+               "{\"tools\":{},\"t\":[\"tools\"]}"));
+  // Text that only looks like the key, a scalar value, nothing to drop.
+  CHECK(strips("{\"say\":\"\\\"tools\\\":[1]\",\"tools\":null}", NULL));
+  CHECK(strips("{\"tools\":[]}", NULL));
+  // Not balanced, or with a NUL byte: left for the parser to reject.
+  CHECK(strips("{\"tools\":[{\"a\":1}}", NULL));
+  CHECK(strips("{\"tools\":[\"open]}", NULL));
+  CHECK(!live_json_without_tools("{\"tools\":[1]}\0", 14, &(size_t){0}));
+
+  CHECK(!make_waiting(&f));
+  int n = snprintf(event, sizeof(event),
+                   "{\"type\":\"session.started\",\"session\":{\"id\":"
+                   "\"opaque-42\",\"model\":\"fixture-model\",\"delegation\":"
+                   "{\"type\":\"responses\",\"responses\":{\"model\":"
+                   "\"fixture-responses\",\"tools\":");
+  CHECK(n > 0);
+  size_t length = (size_t)n;
+  // Schemas of many small values, as the board's tools are.
+  for (int i = 0; i < LIVE_MAX_FUNCTION_TOOLS; ++i) {
+    n = snprintf(
+        event + length, sizeof(event) - length,
+        "%s{\"type\":\"function\",\"name\":\"tool_%02d\",\"parameters\":"
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":"
+        "\"integer\"},\"b\":{\"type\":\"string\",\"enum\":[\"x\",\"y\","
+        "\"z\"]}},\"required\":[\"a\",\"b\"],\"additionalProperties\":"
+        "false},\"strict\":true}",
+        i ? "," : "[", i);
+    CHECK(n > 0 && (size_t)n < sizeof(event) - length);
+    length += (size_t)n;
+  }
+  CHECK(length + 6 < sizeof(event));
+  memcpy(event + length, "]}}}}", 6);
+  length += 5;
+  cJSON_InitHooks(&hooks);
+  heap_now = heap_peak = 0;
+  full = cJSON_ParseWithLength(event, length);
+  size_t full_peak = heap_peak;
+  cJSON_Delete(full);
+  full = NULL;
+  heap_now = heap_peak = 0;
+  live_result_t result = live_session_receive(f.session, event, length);
+  size_t receive_peak = heap_peak;
+  cJSON_InitHooks(NULL);
+  // A tree of the whole event takes several times its length; the tree of
+  // the event without its tools is a small part of that.
+  CHECK(full_peak > 3 * length);
+  CHECK(receive_peak < 1024 && 10 * receive_peak < full_peak);
+  CHECK(result == LIVE_OK);
+  CHECK(live_session_state(f.session) == LIVE_ACTIVE);
+  // The callback still sees the event as it came.
+  CHECK(f.events == 1 && !strcmp(f.type, "session.started"));
+  CHECK(!strncmp(f.event, event, sizeof(f.event) - 1));
+cleanup:
+  cJSON_InitHooks(NULL);
+  cJSON_Delete(full);
+  live_session_destroy(f.session);
+  return failed;
+}
+
 static int test_signaling_errors_and_retry(void) {
   int failed = 0;
   fixture_t f = {0};
@@ -653,6 +754,7 @@ int live_run_tests(bool verbose) {
       {"invalid configuration", test_invalid_configuration},
       {"optional Responses settings", test_responses_defaults},
       {"function tool limits", test_function_tool_limits},
+      {"events without tools", test_events_without_tools},
       {"signaling errors and retry", test_signaling_errors_and_retry},
       {"lifecycle and graceful close", test_lifecycle},
       {"forward compatible events", test_forward_compatible_events},

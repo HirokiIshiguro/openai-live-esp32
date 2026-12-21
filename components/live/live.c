@@ -106,6 +106,117 @@ static live_result_t parse_value(const char *json, size_t length, cJSON **out) {
   return LIVE_OK;
 }
 
+/* Index after the string that starts at json[i], or 0 if it does not end. */
+static size_t skip_string(const char *json, size_t length, size_t i) {
+  for (++i; i < length; ++i) {
+    if (json[i] == '\\')
+      ++i;
+    else if (json[i] == '"')
+      return i + 1;
+  }
+  return 0;
+}
+
+static size_t skip_space(const char *json, size_t length, size_t i) {
+  while (i < length && (json[i] == ' ' || json[i] == '\t' || json[i] == '\n' ||
+                        json[i] == '\r'))
+    ++i;
+  return i;
+}
+
+/* Index after the array or object that starts at json[i], or 0 when it does
+ * not end, its brackets do not match, or it nests deeper than 64 levels. */
+static size_t skip_container(const char *json, size_t length, size_t i) {
+  uint64_t arrays = 0; // One bit a level: 1 for an array, 0 for an object.
+  unsigned depth = 0;
+  while (i < length) {
+    char c = json[i];
+    if (c == '"') {
+      i = skip_string(json, length, i);
+      if (!i)
+        return 0;
+      continue;
+    }
+    if (c == '[' || c == '{') {
+      if (depth == 64)
+        return 0;
+      arrays = (arrays << 1) | (uint64_t)(c == '[');
+      ++depth;
+    } else if (c == ']' || c == '}') {
+      if (!depth || (int)(arrays & 1) != (c == ']'))
+        return 0;
+      arrays >>= 1;
+      if (!--depth)
+        return i + 1;
+    }
+    ++i;
+  }
+  return 0;
+}
+
+/* Writes json without the "tools" containers into out (when not NULL) and
+ * returns the length, or 0 when json is not balanced. *dropped counts the
+ * bytes left out. A string followed by ':' is a key; strings are skipped
+ * whole, so "tools" inside text is never taken for a key. */
+static size_t strip_tools(const char *json, size_t length, char *out,
+                          size_t *dropped) {
+  static const char key[] = "\"tools\"";
+  size_t written = 0, copied = 0, i = 0;
+  *dropped = 0;
+  while (i < length) {
+    if (json[i] != '"') {
+      ++i;
+      continue;
+    }
+    size_t end = skip_string(json, length, i);
+    if (!end)
+      return 0;
+    size_t colon = skip_space(json, length, end);
+    if (end - i == sizeof(key) - 1 && !memcmp(json + i, key, end - i) &&
+        colon < length && json[colon] == ':') {
+      size_t value = skip_space(json, length, colon + 1);
+      if (value < length && (json[value] == '[' || json[value] == '{')) {
+        size_t after = skip_container(json, length, value);
+        if (!after)
+          return 0;
+        if (out) {
+          memcpy(out + written, json + copied, value + 1 - copied);
+          out[written + value + 1 - copied] = json[value] == '[' ? ']' : '}';
+        }
+        written += value + 2 - copied;
+        *dropped += after - value - 2;
+        copied = i = after;
+        continue;
+      }
+    }
+    i = end;
+  }
+  if (out)
+    memcpy(out + written, json + copied, length - copied);
+  return written + length - copied;
+}
+
+char *live_json_without_tools(const char *json, size_t length,
+                              size_t *out_length) {
+  size_t dropped = 0;
+  if (!json || !out_length)
+    return NULL;
+  *out_length = 0;
+  // Keep rejecting NUL bytes even where the tools would be dropped.
+  if (memchr(json, 0, length))
+    return NULL;
+  size_t size = strip_tools(json, length, NULL, &dropped);
+  if (!size || !dropped)
+    return NULL;
+  char *copy = malloc(size + 1);
+  if (!copy)
+    return NULL;
+  strip_tools(json, length, copy, &dropped);
+  copy[size] = 0;
+  *out_length = size;
+  return copy;
+}
+
 static live_result_t parse(const char *json, size_t length, cJSON **out) {
   live_result_t result = parse_value(json, length, out);
   if (result == LIVE_OK && !cJSON_IsObject(*out)) {
@@ -388,7 +499,14 @@ live_result_t live_session_receive(live_session_t *s, const char *json,
       s->state != LIVE_CLOSING)
     return LIVE_INVALID_STATE;
   cJSON *root = NULL;
-  live_result_t result = parse(json, length, &root);
+  // The bound applies to the event as received, before the tools are dropped.
+  if (length > LIVE_MAX_JSON_BYTES)
+    return LIVE_LIMIT_EXCEEDED;
+  size_t stripped_length = 0;
+  char *stripped = live_json_without_tools(json, length, &stripped_length);
+  live_result_t result = stripped ? parse(stripped, stripped_length, &root)
+                                  : parse(json, length, &root);
+  free(stripped);
   if (result != LIVE_OK)
     return result;
   const char *type = string_field(root, "type");
