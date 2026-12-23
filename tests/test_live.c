@@ -268,6 +268,34 @@ static size_t make_tools(char *out, size_t capacity, int count, size_t total,
   return length;
 }
 
+/* The offer is the same text whether it is printed straight into the buffer or,
+ * without the bytes that cJSON wants to spare, printed first and copied. */
+static int test_offer_room(void) {
+  static char expected[LIVE_MAX_JSON_BYTES + 1];
+  int failed = 0;
+  fixture_t f = {0};
+  CHECK(create(&f) == LIVE_OK);
+  CHECK(live_session_offer(f.session, offer_sdp, buffer, sizeof(buffer)) ==
+        LIVE_OK);
+  size_t size = strlen(buffer) + 1;
+  memcpy(expected, buffer, size);
+  for (size_t spare = 0; spare < 16; ++spare) {
+    live_session_destroy(f.session);
+    f.session = NULL;
+    CHECK(create(&f) == LIVE_OK);
+    CHECK(live_session_offer(f.session, offer_sdp, buffer, size - 1) ==
+          LIVE_BUFFER_TOO_SMALL);
+    CHECK(live_session_state(f.session) == LIVE_NEW);
+    memset(buffer, 'x', sizeof(buffer));
+    CHECK(live_session_offer(f.session, offer_sdp, buffer, size + spare) ==
+          LIVE_OK);
+    CHECK(!memcmp(buffer, expected, size) && buffer[size + spare] == 'x');
+  }
+cleanup:
+  live_session_destroy(f.session);
+  return failed;
+}
+
 /* The fork raises upstream's eight tools in 4,096 bytes (openai-live #202). */
 static int test_function_tool_limits(void) {
   static char tools[LIVE_MAX_FUNCTION_TOOLS_BYTES + 64];
@@ -307,9 +335,12 @@ static int test_function_tool_limits(void) {
   heap_now = heap_peak = 0;
   CHECK(live_session_create(&config, &f.session) == LIVE_OK);
   size_t configured = heap_now;
+  heap_peak = heap_now;
   CHECK(live_session_offer(f.session, offer_sdp, buffer, sizeof(buffer)) ==
         LIVE_OK);
   CHECK(configured > LIVE_MAX_FUNCTION_TOOLS_BYTES && heap_now == 0);
+  // The request is printed into the caller's buffer, not into the heap.
+  CHECK(heap_peak - configured < 1024);
   cJSON_InitHooks(NULL);
   live_session_destroy(f.session);
   f.session = NULL;
@@ -880,6 +911,7 @@ int live_run_tests(bool verbose) {
       {"configuration and offer", test_configuration_and_offer},
       {"invalid configuration", test_invalid_configuration},
       {"optional Responses settings", test_responses_defaults},
+      {"offer room", test_offer_room},
       {"function tool limits", test_function_tool_limits},
       {"events without tools", test_events_without_tools},
       {"signaling errors and retry", test_signaling_errors_and_retry},
