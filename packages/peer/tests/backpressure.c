@@ -4,8 +4,11 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 static unsigned checks, calls;
 static int next_error;
+static unsigned char last_datagram[1536];
+static size_t last_size;
 #define CHECK(x)                                                               \
   do {                                                                         \
     ++checks;                                                                  \
@@ -17,6 +20,9 @@ static int next_error;
 static ssize_t injected_sendto(int fd, const void *p, size_t n, int flags,
                                const struct sockaddr *sa, socklen_t len) {
   ++calls;
+  CHECK(n <= sizeof(last_datagram));
+  memcpy(last_datagram, p, n);
+  last_size = n;
   if (next_error) {
     errno = next_error;
     next_error = 0;
@@ -119,9 +125,8 @@ static void initial_pressure(void) {
   peer_connection_destroy(pc);
   udp_socket_close(&remote);
 }
-static void rtp_pressure(void) {
-  UdpSocket remote = {.fd = -1};
-  PeerConnection *pc = connected(&remote);
+static PeerConnection *audio_peer(UdpSocket *remote) {
+  PeerConnection *pc = connected(remote);
   uint8_t key[30] = {0};
   srtp_policy_t p = {0};
   srtp_crypto_policy_set_rtp_default(&p.rtp);
@@ -129,12 +134,80 @@ static void rtp_pressure(void) {
   p.ssrc.type = ssrc_any_outbound;
   p.key = key;
   CHECK(!srtp_create(&pc->dtls.srtp_out, &p));
+  return pc;
+}
+static void rtp_pressure(void) {
+  UdpSocket remote = {.fd = -1};
+  PeerConnection *pc = audio_peer(&remote);
   const uint8_t opus[] = {0xf8, 0xff, 0xfe};
   next_error = ENOMEM;
   CHECK(peer_connection_send_audio(pc, opus, sizeof(opus)) == -1);
   CHECK(pc->state == PEER_CONNECTION_CONNECTED &&
         pc->agent.udp_sockets[0].send_errors == 1);
   CHECK(!peer_connection_send_audio(pc, opus, sizeof(opus)));
+  CHECK(peer_connection_retry_audio(pc) == -1); /* superseded */
+  const int pressure[] = {ENOMEM, ENOBUFS, EAGAIN};
+  for (size_t i = 0; i < sizeof(pressure) / sizeof(pressure[0]); ++i) {
+    next_error = pressure[i];
+    CHECK(peer_connection_send_audio(pc, opus, sizeof(opus)) == -1);
+    const uint16_t seq = pc->encoder.seq_number;
+    const uint32_t timestamp = pc->encoder.timestamp;
+    uint8_t expected[64];
+    size_t size = last_size;
+    CHECK(size > sizeof(opus) + 12 && size <= sizeof(expected));
+    memcpy(expected, last_datagram, size);
+    unsigned before = calls;
+    const uint32_t start = UINT32_MAX - 6;
+    pc->audio_retry_start = start;
+    CHECK(retry_audio_at(pc, start + 3) == 1 && calls == before);
+    next_error = pressure[i];
+    CHECK(retry_audio_at(pc, start + 4) == 1 && calls == before + 1);
+    CHECK(retry_audio_at(pc, start + 11) == 1 && calls == before + 1);
+    CHECK(!retry_audio_at(pc, start + 12) && calls == before + 2);
+    CHECK(last_size == size && !memcmp(expected, last_datagram, size));
+    CHECK(pc->encoder.seq_number == seq && pc->encoder.timestamp == timestamp);
+    CHECK(retry_audio_at(pc, start + 13) == -1 && calls == before + 2);
+  }
+  next_error = EBADF;
+  CHECK(peer_connection_send_audio(pc, opus, sizeof(opus)) == -1);
+  CHECK(peer_connection_retry_audio(pc) == -1);
+  next_error = ENOMEM;
+  CHECK(peer_connection_send_audio(pc, opus, sizeof(opus)) == -1);
+  unsigned before = calls;
+  CHECK(retry_audio_at(pc, pc->audio_retry_start + 20) == -1);
+  CHECK(calls == before);
+  next_error = ENOMEM;
+  CHECK(peer_connection_send_audio(pc, opus, sizeof(opus)) == -1);
+  before = calls;
+  next_error = ENOBUFS;
+  CHECK(retry_audio_at(pc, pc->audio_retry_start + 4) == 1);
+  next_error = ENOMEM;
+  CHECK(retry_audio_at(pc, pc->audio_retry_start + 12) == -1);
+  CHECK(retry_audio_at(pc, pc->audio_retry_start + 16) == -1);
+  CHECK(calls == before + 2);
+  next_error = ENOMEM;
+  CHECK(peer_connection_send_audio(pc, opus, sizeof(opus)) == -1);
+  before = calls;
+  pc->agent.consent_revoked = 1;
+  CHECK(retry_audio_at(pc, pc->audio_retry_start + 4) == -1);
+  CHECK(calls == before);
+  peer_connection_destroy(pc);
+  udp_socket_close(&remote);
+}
+static void timed_audio_pressure(void) {
+  UdpSocket remote = {.fd = -1};
+  PeerConnection *pc = audio_peer(&remote);
+  const uint8_t opus[] = {0xf8, 0xff, 0xfe};
+  next_error = ENOMEM;
+  CHECK(peer_connection_send_audio_at(pc, opus, sizeof(opus), 0) == -1);
+  CHECK(!retry_audio_at(pc, pc->audio_retry_start + 4));
+  CHECK(!peer_connection_send_audio_at(pc, opus, sizeof(opus), 960));
+  next_error = ENOBUFS;
+  CHECK(peer_connection_send_audio_at(pc, opus, sizeof(opus), 1920) == -1);
+  unsigned before = calls;
+  pc->agent.last_consent = ports_get_epoch_time() - 30000;
+  CHECK(retry_audio_at(pc, pc->audio_retry_start + 12) == -1);
+  CHECK(calls == before && pc->agent.consent_revoked);
   peer_connection_destroy(pc);
   udp_socket_close(&remote);
 }
@@ -142,6 +215,7 @@ int main(void) {
   CHECK(!peer_init());
   initial_pressure();
   rtp_pressure();
+  timed_audio_pressure();
   consent_pressure(ENOMEM);
   consent_pressure(ENOBUFS);
   consent_pressure(EAGAIN);

@@ -9,8 +9,13 @@ void audio_close(void *);
 esp_err_t audio_read(void *, int16_t *, size_t);
 esp_err_t audio_write(void *, const int16_t *, size_t);
 uint32_t audio_starvations(void *);
+// Borrow a fresh big-endian QVGA frame until the visitor returns. Serialized
+// on the camera worker. Never keep a DMA buffer during encoding or transport.
+using CameraVisitor = void (*)(const uint8_t *pixels, void *context);
+esp_err_t read_camera(CameraVisitor visit, void *context, bool keep_open);
+void close_camera();
 esp_err_t capture_photo(void *, uint8_t *, size_t, size_t *);
-void view_init(const char *title = "Live Voice");
+void view_init(const char *title = "Live Voice", bool power_control = false);
 void view_update();
 esp_err_t view_brightness(int percent);
 esp_err_t view_display_profile(bool vivid);

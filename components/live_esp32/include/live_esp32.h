@@ -17,7 +17,7 @@ extern "C" {
  * PCM. */
 typedef struct {
   const char *api_key;
-  const char *model;
+  const char *model; /* NULL selects LIVE_DEFAULT_MODEL. */
   const char *responses_model;
   void *context;
   esp_err_t (*audio_open)(void *context);
@@ -68,6 +68,27 @@ typedef struct {
    * and WebRTC stay connected. Zero timeout enables first wake only. */
   bool wake_on_speech;
   unsigned idle_timeout_s;
+  /* Opt in to single-use /live/connections tickets while preconnect is
+   * enabled. Preparation never starts ICE, the microphone or the camera. */
+  bool instant_connect;
+  /* Optional outbound camera track. On the low-priority tool task, supply one
+   * independently decodable Annex B H.264 frame (SPS, PPS, IDR) per call.
+   * Capacity is 64 KiB. Return within 3 s. Serialized with board tools, at
+   * most once per second, only while awake and unmuted. Return ESP_OK with
+   * length zero to intentionally skip an unchanged frame. */
+  esp_err_t (*capture_video)(void *context, uint8_t *annex_b, size_t capacity,
+                             size_t *length);
+  /* Optional companion cleanup for a persistent camera. Runs on the same
+   * worker after an in-flight capture finishes, including on mute/standby. */
+  void (*video_close)(void *context);
+  /* Optional authenticated application signaling. When supplied, api_key is
+   * unused. POST the JSON offer to /v1/live/connections for prepare=true,
+   * /v1/live/sessions otherwise. Return the unmodified answer and HTTP status
+   * via a trusted channel with a bounded timeout. The peer pins the DTLS
+   * certificate from this answer. Runs on the controller, before media. */
+  esp_err_t (*exchange_sdp)(void *context, bool prepare, const char *offer,
+                            char *answer, size_t capacity, size_t *length,
+                            int *http_status);
 } live_esp32_config_t;
 typedef enum {
   LIVE_STARTUP_CONTROL,
@@ -90,6 +111,8 @@ typedef enum {
 typedef struct {
   bool busy, active, muted, finalized;
   bool preconnect_ready, preconnect_pending, https_preconnected;
+  bool instant_ready, instant_used, video_active;
+  uint32_t video_frames_sent, video_frames_skipped, video_errors;
   uint32_t sent_packets, received_packets, played_samples, dropped_packets;
   uint32_t tx_queue_drops, rx_queue_drops, send_errors;
   uint32_t peer_poll_max_us, peer_poll_over_20ms;
@@ -123,6 +146,8 @@ typedef struct {
   live_speaker_t transcript_speaker;
   /* True while an active session is waiting for speech. */
   bool standby;
+  /* Audio frames accepted by UDP after a temporary local queue rejection. */
+  uint32_t send_recovered;
 } live_esp32_status_t;
 /* Initialize once. start/stop/mute are nonblocking and safe on the GUI task. */
 esp_err_t live_esp32_init(const live_esp32_config_t *config);
@@ -146,8 +171,9 @@ esp_err_t live_esp32_peer_test(void);
 esp_err_t live_esp32_photo_test(void);
 void live_esp32_stop(void);
 void live_esp32_mute(bool muted);
-/* Opt-in idle TLS warmup. Enable while the voice UI is open; disable when it
- * closes. Creates no API session and sends no HTTP request or credentials.
+/* Opt-in idle preparation. By default this only warms TLS. With
+ * instant_connect, sends an authenticated connection offer including session
+ * configuration, without activating ICE. Disable when leaving the voice UI.
  * Call network_changed on each IP acquisition/change and loss, even if a rapid
  * reconnect returns to the same IP. Both calls are nonblocking and may precede
  * init. Start remains usable while warmup is pending or unavailable. */

@@ -1,10 +1,116 @@
 #include "AppPolicy.hpp"
+#include "Power.hpp"
+#include "VideoPixels.hpp"
+#include "VideoSampler.hpp"
+#include "playout.hpp"
 #include <array>
 #include <cassert>
 #include <vector>
 
 using namespace stackchan;
+// Simulate a 20 ms speaker clock and a Wi-Fi burst. After packet 49, the
+// next 11 packets arrive together with packet 61 (240 ms between arrivals).
+// Leave one packet of scheduling margin for Opus decode and I2S submission.
+static unsigned playout_underruns(unsigned delay_ms) {
+  live_audio::Prebuffer buffer(delay_ms);
+  int16_t frame[480]{};
+  unsigned queued = 0, underruns = 0;
+  bool playing = false;
+  for (unsigned tick = 0; tick < 100; ++tick) {
+    if (playing) {
+      if (queued)
+        --queued;
+      else
+        ++underruns;
+    }
+    if (tick >= 50 && tick < 62)
+      continue; // 11 held packets and one tick to decode the burst.
+    if (playing) {
+      queued += tick == 62 ? 13 : 1;
+    } else {
+      assert(buffer.append(frame, 480, tick * 20));
+      if (buffer.ready(tick * 20, true)) {
+        playing = true;
+        queued = buffer.size / 480;
+      }
+    }
+  }
+  return underruns;
+}
+
+static void test_video_sampler() {
+  constexpr unsigned side = 64;
+  std::array<uint8_t, side * side * 2> image{};
+  VideoSampler<side, side> sampler;
+  assert(sampler.sample(image.data(), 0));
+  // Failed encodes do not become the reference.
+  assert(sampler.sample(image.data(), 1));
+  sampler.encoded(1);
+  image[0] = 0x08; // One level of sensor noise in a single raw pixel.
+  assert(!sampler.sample(image.data(), 1000001));
+  assert(!sampler.sample(image.data(), 2000001));
+  assert(sampler.sample(image.data(), 3000001));
+  sampler.encoded(3000001);
+  auto square = [&](unsigned size, unsigned color) {
+    for (unsigned y = 0; y < size; ++y)
+      for (unsigned x = 0; x < size; ++x) {
+        const unsigned at = 2 * (y * side + x);
+        image[at] = color >> 8;
+        image[at + 1] = color;
+      }
+  };
+  square(4, 0xf800); // Small detail.
+  assert(sampler.sample(image.data(), 4000001));
+  sampler.encoded(4000001);
+  square(4, 0x0410); // Color change at similar luma.
+  assert(sampler.sample(image.data(), 5000001));
+  sampler.encoded(5000001);
+  assert(!sampler.sample(image.data(), 6000001));
+  square(64, 0);
+  assert(sampler.sample(image.data(), 7000001));
+  sampler.encoded(7000001);
+  square(12, 0x0020); // Gradual green shift must accumulate.
+  assert(!sampler.sample(image.data(), 8000001));
+  square(12, 0x0060);
+  assert(sampler.sample(image.data(), 9000001));
+  // Shifting fine stripes preserves every tile average.
+  for (unsigned i = 0; i < side * side; ++i)
+    image[2 * i] = i % 2 ? 7 : 0;
+  assert(sampler.sample(image.data(), 10000001));
+  sampler.encoded(10000001);
+  for (unsigned i = 0; i < side * side; ++i)
+    image[2 * i] ^= 7;
+  assert(sampler.sample(image.data(), 11000001));
+  // A resumed stream has no old reference, even with an identical view.
+  VideoSampler<side, side> resumed;
+  assert(resumed.sample(image.data(), 10000001));
+}
 int main() {
+  assert(playout_underruns(live_audio::Prebuffer::DELAY_MS) > 0);
+  assert(playout_underruns(VOICE_PLAYOUT_MS) == 0);
+  test_video_sampler();
+  PowerKey key;
+  unsigned ack = 0;
+  auto clear = [&](uint8_t bits) {
+    ack = bits;
+    return true;
+  };
+  assert(!key.consume(0x80, 0, clear) && !ack);
+  assert(!key.consume(0x04, 0, clear) && ack == 4);
+  assert(!key.consume(0x0c, 0, clear) && ack == 12);
+  assert(!key.consume(0x08, 0, [](uint8_t) { return false; }));
+  assert(key.consume(0x88, 0, clear) && ack == 8);
+  assert(!key.consume(0x08, 200000, clear));
+  assert(key.consume(0x08, 300000, clear));
+  uint8_t pixels[8] = {0, 0, 255, 255, 255, 255, 0, 0}, yuv[6]{};
+  to_i420(pixels, yuv, 2, 2);
+  assert(yuv[0] == 16 && yuv[1] == 235 && yuv[4] == 128 && yuv[5] == 128);
+  for (unsigned i = 0; i < 8; i += 2) {
+    pixels[i] = 0xf8;
+    pixels[i + 1] = 0;
+  }
+  to_i420(pixels, yuv, 2, 2);
+  assert(yuv[0] == 82 && yuv[4] == 90 && yuv[5] == 240);
   for (const bool quiet : {false, true}) {
     std::array<int16_t, 3> data{0, 0, 0};
     unsigned reads = 0;

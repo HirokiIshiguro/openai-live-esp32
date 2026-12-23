@@ -24,7 +24,7 @@ It is independently buildable and supplies the device examples' WebRTC transport
 
 ## Core SDK
 
-The core SDK handles Live sessions, WebRTC transport, and audio streaming. Your
+The core SDK handles Live sessions, WebRTC transport, audio streaming, and optional camera input. Your
 application supplies networking and microphone/speaker drivers; a display is
 optional. The device apps below show how to connect these pieces to real hardware.
 
@@ -44,7 +44,9 @@ adapter with your configuration and audio callbacks, then call
 transport implementation.
 
 The SDK uses the public Live WebRTC JSON offer/answer protocol at
-`POST https://api.openai.com/v1/live/sessions`. RTP carries audio; a reliable data
+`POST https://api.openai.com/v1/live/sessions`. Instant Connect can instead
+prepare a single-use WebRTC connection at `POST /v1/live/connections`.
+SRTP carries Opus audio and optional outbound H.264 video. A reliable data
 channel carries JSON events. This is the Live API, whose signaling and event
 contract differs from the Realtime API.
 
@@ -63,9 +65,11 @@ calling `live_esp32_init()`:
 | --- | --- | --- |
 | Frontend instructions | `instructions` | Your board-specific system prompt; `NULL` keeps the adapter default |
 | Startup greeting | `greeting` | Optional spoken welcome of up to 256 bytes, sent once inference is awake |
+| Instant Connect | `instant_connect` | Off by default. Set to `true` with preconnection enabled to prepare the WebRTC offer before Start |
+| Video input | `capture_video` | Off by default. Supply an H.264 camera callback to send video while awake |
 | Speech wake | `wake_on_speech` | Wait for speech to start inference while WebRTC stays connected |
 | Standby timeout | `idle_timeout_s` | 5–60 seconds without transcript activity. Zero keeps inference active after the first wake. |
-| Frontend voice model | `model` | `LIVE_MODEL`, generated from the environment; defaults to `gpt-live-1.1` |
+| Frontend voice model | `model` | `LIVE_MODEL`, generated from the environment; defaults to `gpt-live-1.2` |
 | Delegated Responses model | `responses_model` | `LIVE_RESPONSES_MODEL`, generated from the environment; defaults to `gpt-6-luna` |
 | Backend instructions | `responses_instructions` | Instructions for the delegated backend, such as when to search and how to summarize findings |
 | Backend service tier | `responses_service_tier` | `"priority"` in the device examples |
@@ -119,7 +123,7 @@ file permissions `600`. Pass it to your board's preparation script with
 `--key-file`. For example, the Waveshare preparation command is:
 
 ```sh
-LIVE_MODEL=gpt-live-1.1 LIVE_RESPONSES_MODEL=gpt-6-luna \
+LIVE_MODEL=gpt-live-1.2 LIVE_RESPONSES_MODEL=gpt-6-luna \
 python tools/prepare_voice.py \
   --key-file "$HOME/.config/openai-live-esp32/api-key"
 ```
@@ -158,15 +162,16 @@ Other boards need compatible networking and audio drivers, sufficient memory,
 and validation of task scheduling and audio performance. A display is optional;
 the Sonatino example shows a screenless integration.
 
-The examples use the same protocol, WebRTC transport, Opus audio, and
-120 ms playback reserve. See each device guide for its validation status.
+The examples share the protocol, WebRTC transport and Opus audio. Most use
+the SDK's 120 ms playback reserve. StackChan uses 260 ms and StackChan Cinema
+uses 240 ms. See each device guide for its validation status.
 
 | Device | Audio and display | Session controls | Setup |
 | --- | --- | --- | --- |
 | Waveshare ESP32-S3-Touch-AMOLED-1.8 V2 | Built-in microphone/speaker; 368 × 448 AMOLED | Touch Start/Stop; USB commands and screen mirror | [Waveshare guide](examples/waveshare/README.md) |
 | Waveshare ESP32-S3-Touch-AMOLED-1.75 | Built-in microphones; SPK connector for an external speaker; round 466 × 466 AMOLED | Touch Start/Stop; USB commands and idle screenshots | [Round Waveshare guide](examples/waveshare_round/README.md) |
 | M5Stack CoreS3 LITE | Built-in microphones/speaker and camera; 320 × 240 LCD | Touch Start/Stop; USB commands | [M5Stack guide](examples/m5stack/README.md) |
-| M5Stack StackChan (K151) | CoreS3 microphones/speaker/camera and LCD; feedback pan/tilt servos | Touch Start/Stop; voice-directed camera and head movement; USB diagnostics | [StackChan guide](examples/stackchan/README.md) |
+| M5Stack StackChan (K151) | CoreS3 microphones/speaker/camera and LCD; feedback pan/tilt servos | Short power press, Instant Connect, speech wake, live camera and head movement | [StackChan guide](examples/stackchan/README.md) |
 | M5Stack StackChan Cinema (K151, separate example) | Silent SD-card films with on-device semantic search, plus the same voice/camera/motion tools | Touch the film to reveal Start/Stop; transcript-driven scenes | [Cinema guide](examples/stackchan_cinema/README.md) |
 | ESP-Mosaico (ESP32-S31) | Microphone/speaker, 480 × 480 AMOLED, camera and interaction modules, IMU and haptics | Touch/AI/left-button Start/Stop; right-button mute; voice-directed camera, sensors, lights and infrared | [Mosaico guide](examples/mosaico/README.md) |
 | Sonatino 3.1.x | External CTIA headset with mic; no display | BOOT release starts while idle; RESET reboots; USB `live stop` closes gracefully | [Sonatino guide](examples/sonatino/README.md) |
@@ -201,7 +206,7 @@ It provides:
 - A [USB screen mirror](examples/waveshare/README.md#usb-screen-mirror-and-demo-recording)
   with a laptop viewer and screen-only video recording.
 
-The example uses `gpt-live-1.1` for voice. Model availability and API usage charges
+The example uses `gpt-live-1.2` for voice. Model availability and API usage charges
 depend on your account. Model names can be configured at build time.
 The launcher retains its other apps, including Settings, but excludes the vendor
 Xiaozhi assistant and its separate font, emoji, prompt-audio, and speech-model
@@ -222,9 +227,10 @@ shared. See the [build and flash guide](examples/m5stack/README.md).
 ## StackChan example app
 
 [`examples/stackchan`](examples/stackchan) adds camera-guided head movement to
-M5Stack's **StackChan K151**. Say “Look a little to the side and tell me what
-you see”: the Responses backend can read the head pose, move the pan/tilt
-servos, and capture a fresh photo. The example reuses the CoreS3 audio, camera,
+M5Stack's **StackChan K151**. Briefly press Power to activate a prepared
+connection, then speak to wake it. Ask “What am I holding?” for a live camera
+answer. The camera pauses during standby. The Responses backend can also read
+the head pose, move the pan/tilt servos, and capture a fresh photo. The example reuses the CoreS3 audio, camera,
 and display implementation. Servo feedback, conservative angle/speed limits,
 cancellation, and fault handling stay in its board layer. The base does not
 drive. See the [hardware, setup, and tool guide](examples/stackchan/README.md).
@@ -282,8 +288,8 @@ speaker, display, Wi-Fi reliability, or a complete voice call.
 
 ## Current limits
 
-This is an early SDK. A bounded 120 ms playback reserve absorbs short arrival
-delays; it is not an adaptive jitter buffer. There is no acoustic echo
+This is an early SDK. A fixed playback reserve absorbs short arrival delays.
+Longer gaps can still interrupt a reply. There is no acoustic echo
 cancellation or packet-loss concealment in the example. Audio quality and
 interruptions need further tuning.
 The named Waveshare V2, M5Stack CoreS3 LITE, and Sonatino 3.1.x boards have been

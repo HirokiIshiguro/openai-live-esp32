@@ -68,6 +68,20 @@ dependencies:
       registry_url: https://components.espressif.com
       type: service
     version: 1.5.11
+  espressif/esp_h264:
+    component_hash: a31e639db74308bcef555cf93a56b7f23a1959336e840603deca810319e007f4
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s3
+    - esp32s31
+    - esp32p4
+    version: 1.5.2
   espressif/esp_io_expander:
     component_hash: 7b7f91270172e46ca4597e3874f48d8412e280e8c295559f5922ec38656e3e5f
     dependencies:
@@ -369,10 +383,11 @@ dependencies:
     version: 9.6.0~1
 direct_dependencies:
 - espressif/esp_audio_codec
+- espressif/esp_h264
 - espressif/esp_new_jpeg
 - espressif/m5stack_core_s3
 - idf
 - lvgl/lvgl
-manifest_hash: 709874063ad3d55d771568dffa5aa264d882466ac51ed8fdc19de8aeca6abf8a
+manifest_hash: 5e0ee7ae5b31c3896f905aa06f1f0f75be9c40642d52ddda54f52d85fd37f190
 target: esp32s3
 version: 2.0.0

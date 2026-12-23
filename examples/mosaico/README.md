@@ -148,9 +148,10 @@ Board sources and the USB console are pinned and hash-checked by
 hashes are recorded in [`dependencies.lock`](dependencies.lock); see the
 [third-party inventory](../../THIRD_PARTY_NOTICES.md#esp-mosaico-integration).
 The [application manifest](main/idf_component.yml) also pins the transitive
-font, image, and USB libraries that can otherwise be upgraded when Kconfig
-discovery triggers a second dependency-resolution pass. CI checks the resolved
-lock against the committed versions, hashes, sources, and dependency graph.
+font, image, USB, NAND storage and camera control libraries. This prevents
+Kconfig discovery from upgrading them during a second resolution pass.
+CI compares the resolved versions, hashes, sources and dependency graph
+with the committed lockfile.
 
 This example uses upstream Mbed TLS 4.1.2 with the ESP-IDF PSA/hardware
 compatibility patch and the X.509 empty-name fix, in an isolated component.

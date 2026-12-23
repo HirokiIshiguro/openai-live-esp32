@@ -50,7 +50,7 @@ idf.py -C examples/waveshare_round build
 ```
 
 The preparation script also accepts `OPENAI_API_KEY`. Set `LIVE_MODEL` and
-`LIVE_RESPONSES_MODEL` before preparation to override `gpt-live-1.1` and
+`LIVE_RESPONSES_MODEL` before preparation to override `gpt-live-1.2` and
 `gpt-6-luna`. The example enables priority Responses delegation and web search;
 see the [core configuration guide](../../docs/core.md) for customization.
 

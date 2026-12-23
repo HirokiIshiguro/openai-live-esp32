@@ -1,3 +1,4 @@
+#include "instant_connect.hpp"
 #include "preconnect.hpp"
 #include <cassert>
 
@@ -29,6 +30,14 @@ using Cache = live_https::Preconnect<FakeTls>;
 using State = Cache::State;
 
 int main() {
+  live_https::Ticket ticket;
+  assert(!ticket.usable(1, 123, 0));
+  ticket.set(1, 4000, 100);
+  assert(ticket.usable(1, 123, 101));
+  assert(!ticket.usable(1, 3970, 102));
+  assert(!ticket.usable(2, 123, 103));
+  assert(!ticket.usable(3, 123, 104));
+  assert(!ticket.usable(1, 123, 3600000100LL));
   // Hardware regression: a 14-second-old idle TLS connection passed the
   // health probe, then closed during POST. A healthy probe alone must not
   // allow reuse that close to the observed upstream idle timeout.

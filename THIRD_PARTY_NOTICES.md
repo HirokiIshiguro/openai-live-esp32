@@ -199,22 +199,27 @@ containing API keys, Wi-Fi credentials, or private data.
 ## M5Stack StackChan integration
 
 `examples/stackchan` reuses the M5Stack CoreS3 audio, camera, and display sources
-and the same pinned component graph documented in the
+and the shared camera and display components documented in the
 [M5Stack inventory](#m5stack-cores3-lite-integration), including the
 Espressif-device-only audio/video/JPEG components. StackChan is an ESP32-S3
 product. Its exact registry pins are in
 [`examples/stackchan/dependencies.lock`](examples/stackchan/dependencies.lock).
 
+The caption example alone adds [espressif/esp_h264 1.5.2](https://components.espressif.com/components/espressif/esp_h264/versions/1.5.2)
+for its software encoder. The component ships an Apache-2.0 LICENSE and
+identifies Cisco OpenH264 as the software encoder source. The build retrieves
+the target library from the registry. No codec binaries are stored here.
+
 The added servo/base and RGB LED protocols adapt M5Stack StackChan-BSP and its FTServo
 subdirectory at commit `e2f3b02dbe7f28e26a02adc72bef3aa2c545e4a0` (MIT).
 [Source provenance, modifications, and both retained licenses](third_party/stackchan/README.md)
-are included. No additional binary library or Arduino runtime is linked.
+are included. The servo and LED drivers require no Arduino runtime.
 
 
 ## Optional StackChan cinema assets
 
 The separate [`examples/stackchan_cinema`](examples/stackchan_cinema/README.md)
-uses the same device dependencies as StackChan; its exact pins are in
+shares the CoreS3 drivers and omits the H.264 encoder. Its exact pins are in
 [`dependencies.lock`](examples/stackchan_cinema/dependencies.lock). Media and
 model assets are prepared outside the repository and are not redistributed
 with the source release.

@@ -14,3 +14,6 @@ dependencies:
   espressif/libpng: "1.6.59~1"
   espressif/zlib: "1.4.0"
   espressif/usb: "1.6.1"
+  # Keep NAND storage and camera control on the versions tested on the board.
+  espressif/dhara: "1.1.0"
+  espressif/esp_sccb_intf: "1.0.0"
