@@ -836,12 +836,47 @@ cleanup:
   return failed;
 }
 
+/* Upstream binds the ID of a ticket's session to session.started; the fork
+ * reads that event without the tools it repeats (openai-live #202). */
+static int test_instant_connect_with_tools(void) {
+  int failed = 0;
+  fixture_t f = {0};
+  live_config_t config = {.send = send_message,
+                          .on_event = on_event,
+                          .context = &f,
+                          .responses_model = "fixture-responses"};
+  const char ticket_json[] =
+      "{\"id\":\"ticket\",\"expires_at\":2000000000,"
+      "\"transport\":{\"type\":\"webrtc\",\"sdp\":\"answer\"}}";
+  live_connection_t ticket = {0};
+  CHECK(live_session_create(&config, &f.session) == LIVE_OK);
+  CHECK(live_session_offer(f.session, offer_sdp, buffer, sizeof(buffer)) ==
+        LIVE_OK);
+  CHECK(live_connection_answer(f.session, 201, ticket_json, strlen(ticket_json),
+                               sdp_buffer, sizeof(sdp_buffer),
+                               &ticket) == LIVE_OK);
+  // An event refused for its tools leaves the ID unbound.
+  CHECK(receive(&f, "{\"type\":\"session.started\",\"session\":{\"id\":"
+                    "\"other\",\"tools\":[\"\\u0000\"]}}") ==
+        LIVE_INVALID_JSON);
+  CHECK(!f.events && !*live_session_id(f.session));
+  CHECK(receive(&f, "{\"type\":\"session.started\",\"session\":{\"tools\":["
+                    "{\"id\":\"tool\"}],\"id\":\"opaque-42\"}}") == LIVE_OK);
+  CHECK(!strcmp(live_session_id(f.session), "opaque-42"));
+  CHECK(f.events == 1 && strstr(f.event, "[{\"id\":\"tool\"}]"));
+  CHECK(receive(&f, closed) == LIVE_OK && live_session_finalized(f.session));
+cleanup:
+  live_session_destroy(f.session);
+  return failed;
+}
+
 int live_run_tests(bool verbose) {
   const struct {
     const char *name;
     int (*run)(void);
   } tests[] = {
       {"instant connect", test_instant_connect},
+      {"instant connect with tools", test_instant_connect_with_tools},
       {"configuration and offer", test_configuration_and_offer},
       {"invalid configuration", test_invalid_configuration},
       {"optional Responses settings", test_responses_defaults},
