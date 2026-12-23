@@ -50,7 +50,7 @@ idf.py -C examples/sonatino build
 
 The preparation tool keeps the credential header and hash-verified peer sources
 outside this repository. Set `LIVE_MODEL` and `LIVE_RESPONSES_MODEL` before
-preparation to override `gpt-live-1.1` and `gpt-6-luna`. The example requests
+preparation to override `gpt-live-1.2` and `gpt-6-luna`. The example requests
 priority Responses delegation with hosted web search. Availability depends on
 your API account.
 

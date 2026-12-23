@@ -344,8 +344,9 @@ flash its matching firmware and copy the new pack. The loader retains legacy fla
 `CINEMA` files and their identity for rollback; they do not participate in the new
 directory lookups. Legacy headers and the laptop tools still support flat packs.
 
-Cinema requests a 240 ms PCM priming reserve to tolerate arrival bursts; other
-examples retain the SDK's 120 ms default. This adds initial/rebuffer latency and
+Cinema requests a 240 ms PCM priming reserve to tolerate arrival bursts.
+The regular StackChan app requests 260 ms. The SDK default is 120 ms.
+Priming adds latency at startup and after an underrun and
 cannot repair missing upstream audio. Touch controls appear on touch-down, with
 a 16 ms input polling period while cinema is enabled. `cinema status` reports
 per-window maximum touch polling gaps, SD lock/open/read holds, display flush

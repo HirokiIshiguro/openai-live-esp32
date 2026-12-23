@@ -176,6 +176,12 @@ int peer_connection_send_audio(PeerConnection *pc, const uint8_t *packet,
 int peer_connection_send_audio_at(PeerConnection *, const uint8_t *, size_t,
                                   uint32_t capture_timestamp);
 
+/* Optional after a failed audio send. Only a datagram rejected by the local
+ * UDP queue is eligible. Poll from the owner thread: 1 = try again later,
+ * 0 = sent, -1 = no retry possible. A new audio send supersedes it. Never
+ * retries beyond one 20 ms frame or re-encodes/re-protects an RTP packet. */
+int peer_connection_retry_audio(PeerConnection *);
+
 /* Queue one complete Annex B access unit. The peer copies it and sends one
  * packet per poll. Returns -1 on invalid input, backpressure or lost consent.
  * Use periodic IDR frames with SPS/PPS. No video retransmission or decoder. */

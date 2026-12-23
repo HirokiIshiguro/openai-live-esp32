@@ -6,6 +6,10 @@
 #include <cstring>
 
 namespace stackchan {
+// The camera demo saw ~240 ms gaps followed by bursts on Wi-Fi. Leave one
+// extra Opus frame for decoding and the handoff to the speaker DMA ring.
+constexpr unsigned VOICE_PLAYOUT_MS = 260;
+
 // Keep capture timing and errors intact while silencing microphone test input.
 template <class Quiet, class Read>
 int read_pcm(Quiet quiet, int16_t *pcm, size_t samples, Read read) {

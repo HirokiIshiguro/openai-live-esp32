@@ -205,8 +205,15 @@ checks retain their 4–6 second cadence and the last authenticated response's
 30-second expiry; a failed send never grants or extends consent. There is no
 blocking retry or unbounded packet queue. Actual TLS write errors/pending writes
 still terminate the context rather than reusing a different SCTP buffer.
-Audio sends continue returning the actual transmission error. SCTP restart/reset is
-unsupported and requires a fresh peer. Send paths enforce consent expiry even
+Audio sends return the actual transmission error. After a failed send, the
+owner can poll `peer_connection_retry_audio()` before submitting the next frame.
+Only temporary local UDP queue rejection qualifies. At most two retries reuse
+the exact protected datagram in the encoder buffer, at 4 and 12 ms or the
+next eligible poll. The retry expires at 20 ms, on a new audio send, or on
+loss of consent. It returns 1 while pending, 0 on success and -1 when no
+retry remains. No packet accepted by the socket is retransmitted.
+
+SCTP restart/reset requires a fresh peer. Send paths enforce consent expiry even
 between polls, but timely polling is still required for receiving revocations.
 A non-POSIX port must implement those facilities and validate usrsctp's platform
 configuration. Hardware entropy, thread constraints, memory/CPU limits, and

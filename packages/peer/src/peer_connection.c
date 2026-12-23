@@ -51,6 +51,9 @@ struct PeerConnection {
   size_t sdp_size;
   uint8_t packet[STUN_ATTR_BUF_SIZE], plain[STUN_ATTR_BUF_SIZE];
   int packet_size, offered, remote_set, audio_send_result;
+  int audio_retry_bytes;
+  uint32_t audio_retry_start;
+  uint32_t audio_retry_due_ms;
   uint32_t check_started;
   uint32_t last_rtp_ms;
   uint16_t last_rtp_sequence;
@@ -113,6 +116,7 @@ static void release(PeerConnection *pc) {
   mbedtls_platform_zeroize(pc->packet, sizeof(pc->packet));
   mbedtls_platform_zeroize(pc->plain, sizeof(pc->plain));
   mbedtls_platform_zeroize(&pc->encoder, sizeof(pc->encoder));
+  pc->audio_retry_bytes = 0;
   mbedtls_platform_zeroize(pc->decoder.pending, sizeof(pc->decoder.pending));
   pc->decoder.buffered = 0;
 }
@@ -177,12 +181,32 @@ static int send_dtls(void *ctx, const unsigned char *buf, size_t size) {
     return (int)size;
   return sent;
 }
+// Preserve the encoder's already protected bytes only when sendto actually
+// rejected this datagram. A stale socket error must never authorize a retry.
+static int send_audio_datagram(PeerConnection *pc, int n) {
+  UdpSocket *socket = &pc->agent.udp_sockets[0];
+  const uint32_t errors = socket->send_errors;
+  const int sent = agent_send(&pc->agent, pc->encoder.buf, n);
+  if (sent < 0 && socket->send_errors != errors &&
+      udp_socket_send_would_block(socket))
+    return 1;
+  return sent == n ? 0 : -1;
+}
 static void send_rtp(uint8_t *packet, size_t size, void *ctx) {
   PeerConnection *pc = ctx;
   int n = (int)size;
   pc->audio_send_result = -1;
-  if (!dtls_srtp_encrypt_rtp_packet(&pc->dtls, packet, &n))
-    pc->audio_send_result = agent_send(&pc->agent, packet, n) == n ? 0 : -1;
+  if (packet != pc->encoder.buf ||
+      dtls_srtp_encrypt_rtp_packet(&pc->dtls, packet, &n))
+    return;
+  int result = send_audio_datagram(pc, n);
+  if (result == 1) {
+    pc->audio_retry_bytes = n;
+    pc->audio_retry_start = ports_get_epoch_time();
+    pc->audio_retry_due_ms = 4;
+  } else {
+    pc->audio_send_result = result;
+  }
 }
 PeerConnection *peer_connection_create(PeerConfiguration *config) {
   if (!peer_runtime_ready() || !config ||
@@ -576,6 +600,7 @@ static int send_audio(PeerConnection *pc, const uint8_t *packet, size_t size,
                       const uint32_t *capture_timestamp) {
   if (!pc || pc->state != PEER_CONNECTION_CONNECTED || !pc->config.audio_codec)
     return -1;
+  pc->audio_retry_bytes = 0;
   if (!agent_has_consent(&pc->agent) || pc->sctp.failed ||
       pc->dtls.state != DTLS_SRTP_STATE_CONNECTED)
     return -1;
@@ -584,6 +609,30 @@ static int send_audio(PeerConnection *pc, const uint8_t *packet, size_t size,
                         : rtp_encoder_encode(&pc->encoder, packet, size))
     return -1;
   return pc->audio_send_result;
+}
+static int retry_audio_at(PeerConnection *pc, uint32_t now) {
+  if (!pc || !pc->audio_retry_bytes)
+    return -1;
+  const uint32_t age = now - pc->audio_retry_start;
+  if (age >= 20 || pc->state != PEER_CONNECTION_CONNECTED || pc->sctp.failed ||
+      pc->dtls.state != DTLS_SRTP_STATE_CONNECTED ||
+      !agent_has_consent(&pc->agent)) {
+    pc->audio_retry_bytes = 0;
+    return -1;
+  }
+  // Give the local queue time to drain without blocking the receive loop.
+  if (age < pc->audio_retry_due_ms)
+    return 1;
+  int result = send_audio_datagram(pc, pc->audio_retry_bytes);
+  if (result == 1 && age < 12) {
+    pc->audio_retry_due_ms = 12;
+    return 1;
+  }
+  pc->audio_retry_bytes = 0;
+  return result == 0 ? 0 : -1;
+}
+int peer_connection_retry_audio(PeerConnection *pc) {
+  return retry_audio_at(pc, ports_get_epoch_time());
 }
 int peer_connection_send_audio(PeerConnection *pc, const uint8_t *packet,
                                size_t size) {

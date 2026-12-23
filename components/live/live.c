@@ -298,7 +298,8 @@ live_result_t live_session_create(const live_config_t *config,
   if (!out)
     return LIVE_INVALID_ARGUMENT;
   *out = NULL;
-  if (!config || !config->send || !text_fits(config->model, 127) ||
+  if (!config || !config->send ||
+      (config->model && !text_fits(config->model, 127)) ||
       (config->instructions && strlen(config->instructions) > 4096) ||
       (config->voice && !text_fits(config->voice, 63)) ||
       (config->responses_model && !text_fits(config->responses_model, 127)) ||
@@ -336,7 +337,9 @@ live_result_t live_session_create(const live_config_t *config,
   s->inference = config->wake_on_speech ? INFERENCE_WAITING_FOR_SPEECH
                                         : INFERENCE_AWAKE;
   s->config = cJSON_CreateObject();
-  if (!s->config || !cJSON_AddStringToObject(s->config, "model", config->model))
+  if (!s->config || !cJSON_AddStringToObject(
+                        s->config, "model",
+                        config->model ? config->model : LIVE_DEFAULT_MODEL))
     goto oom;
   if (config->instructions &&
       !cJSON_AddStringToObject(s->config, "instructions", config->instructions))
@@ -465,9 +468,10 @@ live_result_t live_session_offer(live_session_t *s, const char *sdp, char *out,
   return result;
 }
 
-live_result_t live_session_answer(live_session_t *s, int status,
+static live_result_t parse_answer(live_session_t *s, int status,
                                   const char *json, size_t length,
-                                  char *sdp_out, size_t capacity) {
+                                  char *sdp_out, size_t capacity,
+                                  live_connection_t *ticket) {
   if (!s || !sdp_out || !capacity)
     return LIVE_INVALID_ARGUMENT;
   if (s->busy)
@@ -480,22 +484,48 @@ live_result_t live_session_answer(live_session_t *s, int status,
   live_result_t result = parse(json, length, &root);
   if (result != LIVE_OK)
     return result;
-  const char *id = string_field(field(root, "session"), "id");
+  const char *id = string_field(ticket ? root : field(root, "session"), "id");
+  const cJSON *expiry = field(root, "expires_at");
   const cJSON *transport = field(root, "transport");
   const char *kind = string_field(transport, "type");
   const char *sdp = string_field(transport, "sdp");
-  if (!text_fits(id, sizeof(s->id) - 1) || !kind || strcmp(kind, "webrtc") ||
-      !text_fits(sdp, LIVE_MAX_SDP_BYTES))
+  if (!text_fits(id, (ticket ? sizeof(ticket->id) : sizeof(s->id)) - 1) ||
+      (ticket &&
+       (strspn(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456"
+                   "789-_") != strlen(id) ||
+        !cJSON_IsNumber(expiry) ||
+        !(expiry->valuedouble >= 1 && expiry->valuedouble <= 253402300799.0) ||
+        (int64_t)expiry->valuedouble != expiry->valuedouble)) ||
+      !kind || strcmp(kind, "webrtc") || !text_fits(sdp, LIVE_MAX_SDP_BYTES))
     result = LIVE_INVALID_JSON;
   else if (strlen(sdp) + 1 > capacity)
     result = LIVE_BUFFER_TOO_SMALL;
   else {
     strcpy(sdp_out, sdp);
-    strcpy(s->id, id);
+    if (ticket) {
+      strcpy(ticket->id, id);
+      ticket->expires_at = (int64_t)expiry->valuedouble;
+    } else
+      strcpy(s->id, id);
     s->state = LIVE_WAITING;
   }
   cJSON_Delete(root);
   return result;
+}
+
+live_result_t live_session_answer(live_session_t *s, int status,
+                                  const char *json, size_t length,
+                                  char *sdp_out, size_t capacity) {
+  return parse_answer(s, status, json, length, sdp_out, capacity, NULL);
+}
+
+live_result_t live_connection_answer(live_session_t *s, int status,
+                                     const char *json, size_t length,
+                                     char *sdp_out, size_t capacity,
+                                     live_connection_t *ticket) {
+  if (!ticket)
+    return LIVE_INVALID_ARGUMENT;
+  return parse_answer(s, status, json, length, sdp_out, capacity, ticket);
 }
 
 bool live_session_in_standby(const live_session_t *s) {
@@ -531,7 +561,7 @@ live_result_t live_session_receive(live_session_t *s, const char *json,
   }
   if (!strcmp(type, "session.started") || !strcmp(type, "session.closed")) {
     const char *id = string_field(field(root, "session"), "id");
-    if (!id || strcmp(id, s->id)) {
+    if (!text_fits(id, sizeof(s->id) - 1) || (s->id[0] && strcmp(id, s->id))) {
       result = LIVE_INVALID_JSON;
       goto done;
     }
@@ -540,12 +570,16 @@ live_result_t live_session_receive(live_session_t *s, const char *json,
         result = LIVE_INVALID_STATE;
         goto done;
       }
+      if (!s->id[0])
+        strcpy(s->id, id);
       s->state = LIVE_ACTIVE;
     } else {
       if (!text_fits(string_field(root, "reason"), 127)) {
         result = LIVE_INVALID_JSON;
         goto done;
       }
+      if (!s->id[0])
+        strcpy(s->id, id);
       s->state = LIVE_CLOSED;
       s->finalized = true;
     }

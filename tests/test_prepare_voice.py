@@ -47,6 +47,15 @@ class WifiProfilesTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.load(value)
 
+    def test_default_model_and_explicit_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            private = Path(directory) / "private"
+            for env, expected in [({}, "gpt-live-1.2"), ({"LIVE_MODEL": "custom"}, "custom")]:
+                with patch.dict(prepare.os.environ, env, clear=True):
+                    prepare.write_secrets(private, "fixture", [])
+                header = (private / "live_voice_secrets.h").read_text()
+                self.assertIn(f'LIVE_MODEL[] = "{expected}";', header)
+
     def test_private_header(self):
         networks = self.load({"ssid": 'test"\\net', "password": "testpass"})
         with tempfile.TemporaryDirectory() as directory:

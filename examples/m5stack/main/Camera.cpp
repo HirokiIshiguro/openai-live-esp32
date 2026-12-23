@@ -26,6 +26,7 @@ using namespace m5_camera;
 // Capture is serialized by the SDK's photo worker. Nothing streams while idle.
 struct Camera {
   int fd = -1;
+  uint8_t *frames[2]{};
   bool initialized = false, streaming = false, powered = false;
   void close() {
     if (fd >= 0) {
@@ -45,15 +46,8 @@ struct Camera {
   }
   ~Camera() { close(); }
 };
-} // namespace
-
-esp_err_t capture_photo(void *, uint8_t *jpeg, size_t capacity,
-                        size_t *length) {
-  if (!jpeg || !length || capacity > INT_MAX)
-    return ESP_ERR_INVALID_ARG;
-  *length = 0;
-  const int64_t began = esp_timer_get_time();
-  Camera camera;
+Camera camera;
+esp_err_t start_camera() {
   camera.powered =
       true; // Also switch power off after a partial initialization.
   bsp_camera_cfg_t cfg{};
@@ -81,7 +75,6 @@ esp_err_t capture_photo(void *, uint8_t *jpeg, size_t capacity,
   request.memory = V4L2_MEMORY_MMAP;
   if (ioctl(camera.fd, VIDIOC_REQBUFS, &request) || request.count != 2)
     return ESP_ERR_NO_MEM;
-  uint8_t *frames[2]{};
   for (unsigned i = 0; i < 2; ++i) {
     v4l2_buffer buffer{};
     buffer.type = request.type;
@@ -90,43 +83,78 @@ esp_err_t capture_photo(void *, uint8_t *jpeg, size_t capacity,
     if (ioctl(camera.fd, VIDIOC_QUERYBUF, &buffer) ||
         buffer.length != FRAME_BYTES)
       return ESP_FAIL;
-    frames[i] = static_cast<uint8_t *>(mmap(nullptr, buffer.length,
-                                            PROT_READ | PROT_WRITE, MAP_SHARED,
-                                            camera.fd, buffer.m.offset));
-    if (frames[i] == MAP_FAILED || ioctl(camera.fd, VIDIOC_QBUF, &buffer))
+    camera.frames[i] = static_cast<uint8_t *>(
+        mmap(nullptr, buffer.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+             camera.fd, buffer.m.offset));
+    if (camera.frames[i] == MAP_FAILED ||
+        ioctl(camera.fd, VIDIOC_QBUF, &buffer))
       return ESP_FAIL;
   }
+  v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  if (ioctl(camera.fd, VIDIOC_STREAMON, &type))
+    return ESP_ERR_TIMEOUT;
+  camera.streaming = true;
+  return ESP_OK;
+}
+} // namespace
+
+void close_camera() { camera.close(); }
+
+esp_err_t read_camera(CameraVisitor visit, void *context, bool keep_open) {
+  if (!visit)
+    return ESP_ERR_INVALID_ARG;
+  const int64_t began = esp_timer_get_time();
+  const bool warm = camera.streaming;
+  if (!warm) {
+    const auto result = start_camera();
+    if (result != ESP_OK) {
+      camera.close();
+      return result;
+    }
+  }
+  // Cold sensors need exposure settling. For a running stream discard both
+  // outstanding buffers, so the next frame reflects the current scene.
+  const unsigned count = warm ? 3 : 10;
+  bool captured = false;
+  for (unsigned i = 0; i < count && esp_timer_get_time() - began < 2000000;
+       ++i) {
+    v4l2_buffer buffer{};
+    buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buffer.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(camera.fd, VIDIOC_DQBUF, &buffer) || buffer.index >= 2 ||
+        buffer.bytesused != FRAME_BYTES || (buffer.flags & V4L2_BUF_FLAG_ERROR))
+      break;
+    if (i + 1 == count)
+      visit(camera.frames[buffer.index], context);
+    if ((keep_open || i + 1 != count) && ioctl(camera.fd, VIDIOC_QBUF, &buffer))
+      break;
+    captured = i + 1 == count;
+  }
+  if (!keep_open || !captured)
+    camera.close();
+  return captured ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t capture_photo(void *, uint8_t *jpeg, size_t capacity,
+                        size_t *length) {
+  if (!jpeg || !length || capacity > INT_MAX)
+    return ESP_ERR_INVALID_ARG;
+  *length = 0;
+  const int64_t began = esp_timer_get_time();
+  // The still preview outlives capture, so only this path takes a copy.
   auto *raw = static_cast<uint8_t *>(heap_caps_aligned_alloc(
       16, FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!raw)
     return ESP_ERR_NO_MEM;
-  v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-  bool captured = false;
-  if (!ioctl(camera.fd, VIDIOC_STREAMON, &type)) {
-    camera.streaming = true;
-    // Allow exposure/white balance to settle, but bound all dequeue waits.
-    for (unsigned i = 0; i < 10 && esp_timer_get_time() - began < 2000000;
-         ++i) {
-      v4l2_buffer buffer{};
-      buffer.type = request.type;
-      buffer.memory = request.memory;
-      if (ioctl(camera.fd, VIDIOC_DQBUF, &buffer) || buffer.index >= 2 ||
-          buffer.bytesused != FRAME_BYTES ||
-          (buffer.flags & V4L2_BUF_FLAG_ERROR))
-        break;
-      if (i == 9) {
-        memcpy(raw, frames[buffer.index], FRAME_BYTES);
-        captured = true;
-        break;
-      }
-      if (ioctl(camera.fd, VIDIOC_QBUF, &buffer))
-        break;
-    }
+  auto result = read_camera([](const uint8_t *pixels,
+                               void *dst) { memcpy(dst, pixels, FRAME_BYTES); },
+                            raw, false);
+  if (result != ESP_OK) {
+    free(raw);
+    return result;
   }
-  camera.close(); // Stop DMA and release camera memory before JPEG encoding.
   const int64_t captured_at = esp_timer_get_time();
-  result = ESP_ERR_TIMEOUT;
-  if (captured) {
+  {
     auto *workspace = static_cast<uint8_t *>(heap_caps_aligned_alloc(
         16, JPEG_WORKSPACE_BYTES + 64, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!workspace) {
