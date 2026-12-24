@@ -104,6 +104,9 @@ an ambiguous send failure is not retried. The cinema example opts into this.
 The voice name remains a shared adapter setting (`cfg.voice` in
 [`live_esp32.cpp`](components/live_esp32/live_esp32.cpp)); when using the portable
 C library directly, set `live_config_t.instructions` and `live_config_t.voice`.
+The C library also takes `live_config_t.speech_eagerness` (`"low"`, `"medium"`
+or `"high"`): how readily the model starts to speak during a pause. `NULL` leaves
+it out of the request. Both are fixed for the whole session.
 Rebuild and flash after changing settings.
 
 Boards can opt into `capture_photo` and/or declare function tools through

@@ -191,6 +191,48 @@ cleanup:
   return failed;
 }
 
+static int test_speech_eagerness(void) {
+  int failed = 0;
+  fixture_t f = {0};
+  cJSON *root = NULL;
+  live_config_t config = {.model = "fixture-model", .send = send_message};
+  static const char *const values[] = {"low", "medium", "high"};
+  for (size_t i = 0; i < 3; ++i) {
+    char value[8];
+    strcpy(value, values[i]);
+    config.speech_eagerness = value;
+    CHECK(live_session_create(&config, &f.session) == LIVE_OK);
+    value[0] = 'X'; // Copied, not borrowed.
+    CHECK(live_session_offer(f.session, offer_sdp, buffer, sizeof(buffer)) ==
+          LIVE_OK);
+    root = cJSON_Parse(buffer);
+    CHECK(equals(get(root, "session"), "speech_eagerness", values[i]));
+    cJSON_Delete(root);
+    root = NULL;
+    live_session_destroy(f.session);
+    f.session = NULL;
+  }
+  static const char *const wrong[] = {"", "Low", "auto", "highest", "low "};
+  for (size_t i = 0; i < sizeof(wrong) / sizeof(*wrong); ++i) {
+    config.speech_eagerness = wrong[i];
+    CHECK(live_session_create(&config, &f.session) == LIVE_INVALID_ARGUMENT);
+    CHECK(f.session == NULL);
+  }
+  // Neither a voice nor an eagerness: the request is as it was before them.
+  config.speech_eagerness = NULL;
+  CHECK(live_session_create(&config, &f.session) == LIVE_OK);
+  CHECK(live_session_offer(f.session, "v=0", buffer, sizeof(buffer)) ==
+        LIVE_OK);
+  CHECK(!strcmp(buffer,
+                "{\"session\":{\"model\":\"fixture-model\",\"delegation\":"
+                "{\"type\":\"client\"}},\"transport\":{\"type\":\"webrtc\","
+                "\"sdp\":\"v=0\"}}"));
+cleanup:
+  cJSON_Delete(root);
+  live_session_destroy(f.session);
+  return failed;
+}
+
 static int test_responses_defaults(void) {
   int failed = 0;
   fixture_t f = {0};
@@ -910,6 +952,7 @@ int live_run_tests(bool verbose) {
       {"instant connect with tools", test_instant_connect_with_tools},
       {"configuration and offer", test_configuration_and_offer},
       {"invalid configuration", test_invalid_configuration},
+      {"speech eagerness", test_speech_eagerness},
       {"optional Responses settings", test_responses_defaults},
       {"offer room", test_offer_room},
       {"function tool limits", test_function_tool_limits},
