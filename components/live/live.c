@@ -279,7 +279,13 @@ static bool add_developer_message(cJSON *session, const char *text) {
          cJSON_AddStringToObject(part, "text", text);
 }
 
-static live_result_t copy_json(const cJSON *root, char *out, size_t capacity) {
+static live_result_t copy_json(cJSON *root, char *out, size_t capacity) {
+  /* Straight into out: printing first takes two more copies of the text from
+   * the heap. cJSON wants a few bytes to spare, so near the limits the text is
+   * printed and measured as before. */
+  size_t room = capacity < LIVE_MAX_JSON_BYTES ? capacity : LIVE_MAX_JSON_BYTES;
+  if (cJSON_PrintPreallocated(root, out, (int)room, false))
+    return LIVE_OK;
   char *encoded = cJSON_PrintUnformatted(root);
   if (!encoded)
     return LIVE_OUT_OF_MEMORY;

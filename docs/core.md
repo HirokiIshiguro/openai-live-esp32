@@ -253,8 +253,9 @@ callback still receives the event as it came. The size, nesting and NUL
 limits above are checked on the whole event first, so the dropped values are
 held to them too. Applications that parse such events themselves can use
 `live_json_without_tools` in the same way, after the same checks. The core
-also frees its tree of the session configuration once the offer is made, and
-lends it to the request instead of copying it.
+also frees its tree of the session configuration once the offer is made, lends
+it to the request instead of copying it, and prints the request straight into
+the caller's buffer.
 Raw or decoded NUL bytes and ambiguous lifecycle fields are rejected. JSON
 parsing allocates on the control path; the audio path uses bounded buffers.
 
