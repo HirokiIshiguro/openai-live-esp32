@@ -35,6 +35,11 @@ static bool text_fits(const char *text, size_t maximum) {
   return text && text[0] && strlen(text) <= maximum;
 }
 
+static bool eagerness_valid(const char *text) {
+  return !strcmp(text, "low") || !strcmp(text, "medium") ||
+         !strcmp(text, "high");
+}
+
 /* Reject ambiguous discriminators and IDs instead of selecting the first. */
 static const cJSON *field(const cJSON *object, const char *name) {
   if (!cJSON_IsObject(object))
@@ -308,6 +313,8 @@ live_result_t live_session_create(const live_config_t *config,
       (config->model && !text_fits(config->model, 127)) ||
       (config->instructions && strlen(config->instructions) > 4096) ||
       (config->voice && !text_fits(config->voice, 63)) ||
+      (config->speech_eagerness &&
+       !eagerness_valid(config->speech_eagerness)) ||
       (config->responses_model && !text_fits(config->responses_model, 127)) ||
       (config->responses_service_tier &&
        !text_fits(config->responses_service_tier, 31)) ||
@@ -356,6 +363,10 @@ live_result_t live_session_create(const live_config_t *config,
     if (!output || !cJSON_AddStringToObject(output, "voice", config->voice))
       goto oom;
   }
+  if (config->speech_eagerness &&
+      !cJSON_AddStringToObject(s->config, "speech_eagerness",
+                               config->speech_eagerness))
+    goto oom;
   if (config->wake_on_speech) {
     cJSON *wake = cJSON_AddObjectToObject(s->config, "wake_policy");
     if (!wake || !cJSON_AddStringToObject(wake, "type", "speech") ||

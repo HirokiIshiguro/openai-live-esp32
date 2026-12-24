@@ -58,6 +58,9 @@ typedef struct {
   const char *model;           /* NULL selects LIVE_DEFAULT_MODEL. */
   const char *instructions;    /* Optional, at most 4096 bytes. */
   const char *voice;           /* Optional, at most 63 bytes. */
+  /* Optional: how readily the model starts to speak during a pause. Exactly
+   * "low", "medium" or "high"; NULL omits it (the server's default). */
+  const char *speech_eagerness;
   const char *responses_model; /* Optional: selects Responses delegation. */
   live_send_fn send;
   live_event_fn on_event;
